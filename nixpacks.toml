@@ -2,5 +2,7 @@
 # with no root package.json, so Nixpacks detects no language provider on its
 # own and the build has no Node.js. Install Node.js explicitly so the
 # Railway build/start scripts can run npm/node.
+# NOTE: use the unversioned `nodejs` package — `nodejs_22` is not defined in
+# the nixpkgs revision Nixpacks pins.
 [phases.setup]
-nixPkgs = ["nodejs_22"]
+nixPkgs = ["nodejs"]
