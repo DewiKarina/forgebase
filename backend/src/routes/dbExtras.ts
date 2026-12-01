@@ -16,7 +16,7 @@ import {
   type GraphQLOutputType,
 } from "graphql";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
+import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
 import {
   badRequest,
   notFound,
@@ -888,9 +888,9 @@ const EXTENSION_ALLOWLIST = [
   "vector",
 ];
 
-async function adminIdByEmail(email: string): Promise<string> {
-  const { rows } = await pool.query(`SELECT id FROM forge.admins WHERE email = $1`, [email]);
-  if (rows.length === 0) throw new ApiError(401, "admin not found");
+async function consoleUserIdByEmail(email: string): Promise<string> {
+  const { rows } = await pool.query(`SELECT id FROM forge.console_users WHERE email = $1`, [email]);
+  if (rows.length === 0) throw new ApiError(401, "console user not found");
   return rows[0].id as string;
 }
 
@@ -909,7 +909,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/webhooks", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const v = validateWebhookBody(body);
     await getTableDef(ref, v.table_name); // 404 if the table does not exist
@@ -919,19 +919,19 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
        RETURNING id, table_name, events, url, active, created_at`,
       [ref, v.table_name, v.events, v.url, v.secret],
     );
-    await logAudit(admin.email, "webhook.create", ref, { table: v.table_name, url: v.url });
+    await logAudit(user.email, "webhook.create", ref, { table: v.table_name, url: v.url });
     return reply.code(201).send({ ...rows[0], has_secret: true });
   });
 
   app.delete("/api/v1/:ref/webhooks/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `DELETE FROM forge.webhooks WHERE id = $1 AND project_ref = $2 RETURNING id, table_name`,
       [id, ref],
     );
     if (rows.length === 0) throw notFound("webhook not found");
-    await logAudit(admin.email, "webhook.delete", ref, { table: rows[0].table_name });
+    await logAudit(user.email, "webhook.delete", ref, { table: rows[0].table_name });
     return reply.code(204).send();
   });
 
@@ -968,7 +968,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   // ---- RPC / database functions (1.12) ----
   app.post("/api/v1/:ref/rpc", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (!isValidIdent(name)) throw badRequest("invalid function name (only [a-z0-9_])");
@@ -1008,7 +1008,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(admin.email, "rpc.create", ref, { function: name });
+    await logAudit(user.email, "rpc.create", ref, { function: name });
     const fn = await getProjectFunction(ref, name);
     return reply.code(201).send({ function: fn });
   });
@@ -1022,7 +1022,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   app.delete("/api/v1/:ref/rpc/:name", async (req, reply) => {
     const { ref, name } = req.params as { ref: string; name: string };
     if (!isValidIdent(name)) throw badRequest("invalid function name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const fns = (await listProjectFunctions(ref)).filter((f) => f.name === name);
     if (fns.length === 0) throw notFound(`function not found: ${name}`);
     for (const fn of fns) {
@@ -1034,7 +1034,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
         throw dbError(err);
       }
     }
-    await logAudit(admin.email, "rpc.delete", ref, { function: name });
+    await logAudit(user.email, "rpc.delete", ref, { function: name });
     return reply.code(204).send();
   });
 
@@ -1096,7 +1096,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   app.post("/api/v1/:ref/tables/:table/triggers", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
@@ -1129,14 +1129,14 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(admin.email, "trigger.create", ref, { table, trigger: name });
+    await logAudit(user.email, "trigger.create", ref, { table, trigger: name });
     return reply.code(201).send({ trigger: { name, timing, events: upper, function_name: functionName } });
   });
 
   app.delete("/api/v1/:ref/tables/:table/triggers/:name", async (req, reply) => {
     const { ref, table, name } = req.params as { ref: string; table: string; name: string };
     if (!isValidIdent(table) || !isValidIdent(name)) throw badRequest("invalid name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const existing = await listTableTriggers(ref, table);
     if (!existing.some((t) => t.name === name)) throw notFound(`trigger not found: ${name}`);
@@ -1145,7 +1145,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(admin.email, "trigger.delete", ref, { table, trigger: name });
+    await logAudit(user.email, "trigger.delete", ref, { table, trigger: name });
     return reply.code(204).send();
   });
 
@@ -1161,7 +1161,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   app.post("/api/v1/:ref/tables/:table/indexes", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const columns = body.columns as unknown;
@@ -1187,14 +1187,14 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(admin.email, "index.create", ref, { table, index: name });
+    await logAudit(user.email, "index.create", ref, { table, index: name });
     return reply.code(201).send({ index: { name, columns, method, unique } });
   });
 
   app.delete("/api/v1/:ref/tables/:table/indexes/:name", async (req, reply) => {
     const { ref, table, name } = req.params as { ref: string; table: string; name: string };
     if (!isValidIdent(table) || !isValidIdent(name)) throw badRequest("invalid name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const existing = await listTableIndexes(ref, table);
     if (!existing.some((ix) => ix.name === name)) throw notFound(`index not found: ${name}`);
@@ -1203,13 +1203,13 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(admin.email, "index.delete", ref, { table, index: name });
+    await logAudit(user.email, "index.delete", ref, { table, index: name });
     return reply.code(204).send();
   });
 
   // ---- Extensions (1.11) ----
   app.get("/api/v1/extensions", async (req) => {
-    requireAdmin(req);
+    requireConsoleUser(req);
     const { rows } = await pool.query(
       `SELECT a.name, a.default_version, a.comment,
               (e.extname IS NOT NULL) AS installed
@@ -1221,7 +1221,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/extensions", async (req, reply) => {
-    const admin = requireAdmin(req);
+    const user = requireConsoleUser(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (typeof name !== "string" || !EXTENSION_ALLOWLIST.includes(name))
@@ -1237,12 +1237,12 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw badRequest(`could not enable extension ${name}: ${(err as Error).message}`);
     }
-    await logAudit(admin.email, "extension.enable", null, { extension: name });
+    await logAudit(user.email, "extension.enable", null, { extension: name });
     return reply.code(201).send({ name, installed: true });
   });
 
   app.delete("/api/v1/extensions/:name", async (req, reply) => {
-    const admin = requireAdmin(req);
+    const user = requireConsoleUser(req);
     const { name } = req.params as { name: string };
     if (!EXTENSION_ALLOWLIST.includes(name))
       throw badRequest(`extension not allowed (allowlist: ${EXTENSION_ALLOWLIST.join(", ")})`);
@@ -1253,13 +1253,13 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       // on the extension — dropping pgcrypto fails while vault.* exists).
       throw badRequest(`could not drop extension ${name}: ${(err as Error).message}`);
     }
-    await logAudit(admin.email, "extension.disable", null, { extension: name });
+    await logAudit(user.email, "extension.disable", null, { extension: name });
     return reply.code(204).send();
   });
 
   // ---- Roles (1.10) — Postgres roles are database-global, not per-project. ----
   app.get("/api/v1/roles", async (req) => {
-    requireAdmin(req);
+    requireConsoleUser(req);
     const { rows } = await pool.query(
       `SELECT rolname AS name, rolcanlogin AS login FROM pg_roles
         WHERE rolname NOT LIKE 'pg\\_%' AND rolname <> 'postgres'
@@ -1270,7 +1270,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/roles", async (req, reply) => {
-    const admin = requireAdmin(req);
+    const user = requireConsoleUser(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (!isValidIdent(name)) throw badRequest("invalid role name (only [a-z0-9_])");
@@ -1292,12 +1292,12 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw badRequest(`could not create role ${name}: ${(err as Error).message}`);
     }
-    await logAudit(admin.email, "role.create", null, { role: name });
+    await logAudit(user.email, "role.create", null, { role: name });
     return reply.code(201).send({ name, login: true });
   });
 
   app.delete("/api/v1/roles/:name", async (req, reply) => {
-    const admin = requireAdmin(req);
+    const user = requireConsoleUser(req);
     const { name } = req.params as { name: string };
     if (!isValidIdent(name)) throw badRequest("invalid role name");
     const { rows: cur } = await pool.query(`SELECT current_user AS u`);
@@ -1311,19 +1311,19 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw badRequest(`could not drop role ${name}: ${(err as Error).message}`);
     }
-    await logAudit(admin.email, "role.delete", null, { role: name });
+    await logAudit(user.email, "role.delete", null, { role: name });
     return reply.code(204).send();
   });
 
   // ---- Saved SQL queries (1.9) ----
   app.get("/api/v1/saved-queries", async (req) => {
-    const admin = requireAdmin(req);
-    const adminId = await adminIdByEmail(admin.email);
+    const user = requireConsoleUser(req);
+    const consoleUserId = await consoleUserIdByEmail(user.email);
     const q = req.query as Record<string, string | undefined>;
-    const params: unknown[] = [adminId];
+    const params: unknown[] = [consoleUserId];
     let sql =
       `SELECT id, project_ref, name, sql, created_at FROM forge.saved_queries
-        WHERE owner_admin_id = $1`;
+        WHERE owner_id = $1`;
     if (q.project_ref) {
       params.push(q.project_ref);
       sql += ` AND project_ref = $${params.length}`;
@@ -1334,8 +1334,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/saved-queries", async (req, reply) => {
-    const admin = requireAdmin(req);
-    const adminId = await adminIdByEmail(admin.email);
+    const user = requireConsoleUser(req);
+    const consoleUserId = await consoleUserIdByEmail(user.email);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (typeof name !== "string" || !name.trim() || name.length > 200)
@@ -1350,20 +1350,20 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       projectRef = body.project_ref as string;
     }
     const { rows } = await pool.query(
-      `INSERT INTO forge.saved_queries (owner_admin_id, project_ref, name, sql)
+      `INSERT INTO forge.saved_queries (owner_id, project_ref, name, sql)
        VALUES ($1,$2,$3,$4) RETURNING id, project_ref, name, sql, created_at`,
-      [adminId, projectRef, name.trim(), sqlText],
+      [consoleUserId, projectRef, name.trim(), sqlText],
     );
     return reply.code(201).send(rows[0]);
   });
 
   app.delete("/api/v1/saved-queries/:id", async (req, reply) => {
-    const admin = requireAdmin(req);
-    const adminId = await adminIdByEmail(admin.email);
+    const user = requireConsoleUser(req);
+    const consoleUserId = await consoleUserIdByEmail(user.email);
     const { id } = req.params as { id: string };
     const { rows } = await pool.query(
-      `DELETE FROM forge.saved_queries WHERE id = $1 AND owner_admin_id = $2 RETURNING id`,
-      [id, adminId],
+      `DELETE FROM forge.saved_queries WHERE id = $1 AND owner_id = $2 RETURNING id`,
+      [id, consoleUserId],
     );
     if (rows.length === 0) throw notFound("saved query not found");
     return reply.code(204).send();
@@ -1416,7 +1416,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/schema/apply", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const sqlText = body.sql as string;
     if (typeof sqlText !== "string" || !sqlText.trim()) throw badRequest("sql is required");
@@ -1437,7 +1437,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       client.release();
     }
     await syncRegistry(ref);
-    await logAudit(admin.email, "schema.apply", ref, { statements: statements.length });
+    await logAudit(user.email, "schema.apply", ref, { statements: statements.length });
     return reply.send({ ok: true, statements: statements.length });
   });
 
@@ -1453,7 +1453,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   app.post("/api/v1/:ref/tables/:table/column-privileges", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const column = body.column as string;
@@ -1473,7 +1473,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
        RETURNING id, project_ref, table_name, column_name, role, can_read, can_write, created_at`,
       [ref, table, column, role, body.can_read, body.can_write],
     );
-    await logAudit(admin.email, "column_privilege.set", ref, {
+    await logAudit(user.email, "column_privilege.set", ref, {
       table, column, role, can_read: body.can_read, can_write: body.can_write,
     });
     return reply.code(201).send(rows[0]);
@@ -1482,7 +1482,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   app.delete("/api/v1/:ref/tables/:table/column-privileges/:id", async (req, reply) => {
     const { ref, table, id } = req.params as { ref: string; table: string; id: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `DELETE FROM forge.column_privileges
         WHERE id = $1 AND project_ref = $2 AND table_name = $3
@@ -1490,7 +1490,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       [id, ref, table],
     );
     if (rows.length === 0) throw notFound("column privilege not found");
-    await logAudit(admin.email, "column_privilege.delete", ref, {
+    await logAudit(user.email, "column_privilege.delete", ref, {
       table, column: rows[0].column_name, role: rows[0].role,
     });
     return reply.code(204).send();

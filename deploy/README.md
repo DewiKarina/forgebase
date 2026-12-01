@@ -28,7 +28,7 @@ sudo -u postgres psql -c "CREATE DATABASE forgebase OWNER forgebase;"
 psql "postgresql://forgebase:change-this@localhost:5432/forgebase" \
   -f backend/migrations/001_init.sql
 cd backend
-cp .env.example .env   # set a long random ADMIN_JWT_SECRET
+cp .env.example .env   # set a long random FORGE_JWT_SECRET
 npm install && npm run build
 # Run as a service — see deploy/forgebase.service
 sudo systemctl enable --now forgebase
@@ -118,5 +118,5 @@ storage, mount persistent disk at the storage path and set
 
 ## Before handover
 
-Change `ADMIN_JWT_SECRET` and the admin password, and remove any test
+Change `FORGE_JWT_SECRET` and the console user password, and remove any test
 data. See `TRANSFER.md` for the handover checklist.

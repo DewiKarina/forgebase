@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject, type ProjectRole } from "../auth";
+import { requireConsoleUser, requireConsoleProject, type ProjectRole } from "../auth";
 import { badRequest, notFound, isValidIdent, qi, ApiError } from "../util";
 import { logAudit } from "./audit";
 
@@ -34,7 +34,7 @@ async function getPolicies(
 
 /**
  * Enforce row-level policies for one auto-REST operation.
- * - role "service" (project API key / admin JWT) always bypasses.
+ * - role "service" (project API key / console JWT) always bypasses.
  * - No policy for (table, role, operation) = open (the v0.1 behaviour).
  * - A deny policy (allowed=false) rejects with 403.
  * - An allow policy with a filter only permits rows whose filter_column
@@ -89,7 +89,7 @@ export async function policyFilterWhere(
 }
 
 export function registerPolicyRoutes(app: FastifyInstance): void {
-  // GET /api/v1/:ref/tables/:table/policies (admin) — list policies
+  // GET /api/v1/:ref/tables/:table/policies (console) — list policies
   app.get("/api/v1/:ref/tables/:table/policies", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
@@ -104,11 +104,11 @@ export function registerPolicyRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // POST /api/v1/:ref/tables/:table/policies (admin) — create/upsert one policy
+  // POST /api/v1/:ref/tables/:table/policies (console) — create/upsert one policy
   app.post("/api/v1/:ref/tables/:table/policies", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const role = body.role as string;
     const operation = body.operation as string;
@@ -136,23 +136,23 @@ export function registerPolicyRoutes(app: FastifyInstance): void {
        RETURNING id, role, operation, allowed, filter_column, filter_value, created_at`,
       [ref, table, role, operation, body.allowed, filterColumn, filterValue],
     );
-    await logAudit(admin.email, "policy.set", ref, {
+    await logAudit(user.email, "policy.set", ref, {
       table, role, operation, allowed: body.allowed, filter_column: filterColumn,
     });
     return reply.code(201).send(rows[0]);
   });
 
-  // DELETE /api/v1/:ref/tables/:table/policies/:id (admin)
+  // DELETE /api/v1/:ref/tables/:table/policies/:id (console)
   app.delete("/api/v1/:ref/tables/:table/policies/:id", async (req, reply) => {
     const { ref, table, id } = req.params as { ref: string; table: string; id: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.table_policies WHERE id = $1 AND project_ref = $2 AND table_name = $3 RETURNING id, role, operation",
       [id, ref, table],
     );
     if (rows.length === 0) throw notFound("policy not found");
-    await logAudit(admin.email, "policy.delete", ref, {
+    await logAudit(user.email, "policy.delete", ref, {
       table, role: rows[0].role, operation: rows[0].operation,
     });
     return reply.code(204).send();

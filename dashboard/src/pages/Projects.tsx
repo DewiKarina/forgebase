@@ -202,11 +202,11 @@ export default function Projects() {
       <div className="mt-8">
         <h3 className="mb-2 text-sm font-semibold text-zinc-200">API reference</h3>
         <CodeBlock
-          code={`# List projects (admin JWT)
-curl -H "Authorization: Bearer <ADMIN_JWT>" http://localhost:3000/projects
+          code={`# List projects (console JWT)
+curl -H "Authorization: Bearer <CONSOLE_JWT>" http://localhost:3000/projects
 
 # Create project — returns apiKey + anonKey exactly once
-curl -X POST -H "Authorization: Bearer <ADMIN_JWT>" \\
+curl -X POST -H "Authorization: Bearer <CONSOLE_JWT>" \\
   -H "Content-Type: application/json" \\
   -d '{"name":"my-app"}' http://localhost:3000/projects`}
         />

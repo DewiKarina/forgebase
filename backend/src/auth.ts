@@ -6,14 +6,13 @@ import { pool } from "./db";
 import { config } from "./env";
 import { unauthorized, notFound, ApiError } from "./util";
 
-export type ConsoleRole = "owner" | "user";
-
-export interface AdminIdentity {
+/** A console user: any person with a ForgeBase console account
+ * (email + password, or Google / GitHub OAuth). There is no privileged
+ * role — every console user is equal; project ownership is per-project
+ * (forge.projects.owner_id) and org membership is per-org. */
+export interface ConsoleUser {
   id: string;
   email: string;
-  /** 'owner' = the instance owner (sees and manages every project);
-   *  'user' = a regular account from public signup (own projects only). */
-  role: ConsoleRole;
 }
 export interface ProjectIdentity {
   ref: string;
@@ -33,33 +32,33 @@ export async function checkPassword(pw: string, hash: string): Promise<boolean> 
   return bcrypt.compare(pw, hash);
 }
 
-export function signAdminToken(admin: AdminIdentity): string {
+export function signConsoleToken(user: ConsoleUser): string {
   return jwt.sign(
-    { sub: admin.id, email: admin.email, role: admin.role },
-    config.adminJwtSecret,
+    { sub: user.id, email: user.email },
+    config.forgeJwtSecret,
     { expiresIn: "15m" },
   );
 }
 
-export async function createRefreshToken(adminId: string): Promise<string> {
+export async function createRefreshToken(consoleUserId: string): Promise<string> {
   const token = crypto.randomBytes(48).toString("hex");
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
   await pool.query(
-    "INSERT INTO forge.refresh_tokens (admin_id, token_hash, expires_at) VALUES ($1,$2,$3)",
-    [adminId, tokenHash, expiresAt],
+    "INSERT INTO forge.refresh_tokens (console_user_id, token_hash, expires_at) VALUES ($1,$2,$3)",
+    [consoleUserId, tokenHash, expiresAt],
   );
   return token;
 }
 
 export async function rotateRefreshToken(
   token: string,
-): Promise<{ admin: AdminIdentity; token: string; refreshToken: string }> {
+): Promise<{ user: ConsoleUser; token: string; refreshToken: string }> {
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   const { rows } = await pool.query(
-    `SELECT rt.id, rt.admin_id, rt.expires_at, a.email, a.role
+    `SELECT rt.id, rt.console_user_id, rt.expires_at, u.email
        FROM forge.refresh_tokens rt
-       JOIN forge.admins a ON a.id = rt.admin_id
+       JOIN forge.console_users u ON u.id = rt.console_user_id
       WHERE rt.token_hash = $1`,
     [tokenHash],
   );
@@ -71,46 +70,33 @@ export async function rotateRefreshToken(
   }
   // Rotate: delete old, issue new pair.
   await pool.query("DELETE FROM forge.refresh_tokens WHERE id = $1", [row.id]);
-  const admin: AdminIdentity = {
-    id: row.admin_id,
+  const user: ConsoleUser = {
+    id: row.console_user_id,
     email: row.email,
-    role: row.role === "owner" ? "owner" : "user",
   };
-  const refreshToken = await createRefreshToken(admin.id);
-  return { admin, token: signAdminToken(admin), refreshToken };
+  const refreshToken = await createRefreshToken(user.id);
+  return { user, token: signConsoleToken(user), refreshToken };
 }
 
 /**
  * Verify a console JWT from `Authorization: Bearer <token>`.
- * Any console account passes (owner or regular user); the legacy
- * role claim "admin" (issued before roles existed) is treated as the
- * instance owner. Use requireOwner / requireConsoleProject when the
- * caller's scope matters.
+ * Any console account passes — there is no privileged role. (Tokens
+ * issued before the role removal may still carry a `role` claim; it
+ * is ignored.) Use requireConsoleProject when the caller's project
+ * scope matters.
  */
-export function requireAdmin(req: FastifyRequest): AdminIdentity {
+export function requireConsoleUser(req: FastifyRequest): ConsoleUser {
   const header = req.headers.authorization || "";
   const m = header.match(/^Bearer\s+(.+)$/);
-  if (!m) throw unauthorized("missing admin token");
+  if (!m) throw unauthorized("missing console token");
   try {
-    const payload = jwt.verify(m[1], config.adminJwtSecret) as jwt.JwtPayload;
-    const role = String(payload.role || "");
-    if (!payload.sub) throw unauthorized("invalid admin token");
-    if (role === "owner" || role === "admin")
-      return { id: String(payload.sub), email: String(payload.email || ""), role: "owner" };
-    if (role === "user")
-      return { id: String(payload.sub), email: String(payload.email || ""), role: "user" };
-    throw unauthorized("invalid admin token");
+    const payload = jwt.verify(m[1], config.forgeJwtSecret) as jwt.JwtPayload;
+    if (!payload.sub) throw unauthorized("invalid console token");
+    return { id: String(payload.sub), email: String(payload.email || "") };
   } catch (err) {
     if (err instanceof ApiError) throw err;
-    throw unauthorized("invalid admin token");
+    throw unauthorized("invalid console token");
   }
-}
-
-/** Console JWT of the instance owner only (regular users get 403). */
-export function requireOwner(req: FastifyRequest): AdminIdentity {
-  const admin = requireAdmin(req);
-  if (admin.role !== "owner") throw new ApiError(403, "only the instance owner can do this");
-  return admin;
 }
 
 export async function getProjectByRef(ref: string): Promise<ProjectIdentity> {
@@ -134,18 +120,18 @@ export async function getProjectByApiKey(key: string): Promise<ProjectIdentity |
 export type ProjectRole = "service" | "anon" | "authenticated";
 
 /**
- * 6.11 / 6.12 — what one admin may do with one project.
- * - "owner": the project's owner_admin_id (full access, incl. delete
+ * 6.11 / 6.12 — what one console user may do with one project.
+ * - "owner": the project's owner_id (full access, incl. delete
  *   and transfer).
  * - "org-owner" / "org-admin": member of the org the project belongs
  *   to (full project access; org-owner can also manage members).
  * - "org-viewer": org member with read-only access (GETs allowed,
  *   any write is 403).
- * - null: the admin has no access to this project (the project does
+ * - null: the user has no access to this project (the project does
  *   not exist, or it belongs to someone else and no org grants
  *   access) — callers answer 404, never revealing the project exists.
  */
-export type AdminProjectAccess =
+export type ConsoleProjectAccess =
   | "owner"
   | "org-owner"
   | "org-admin"
@@ -158,21 +144,21 @@ export function isReadMethod(req: FastifyRequest): boolean {
   return m === "GET" || m === "HEAD" || m === "OPTIONS";
 }
 
-export async function getAdminProjectAccess(
-  adminId: string,
+export async function getConsoleProjectAccess(
+  consoleUserId: string,
   ref: string,
-): Promise<AdminProjectAccess> {
+): Promise<ConsoleProjectAccess> {
   const { rows } = await pool.query(
-    "SELECT owner_admin_id, org_id FROM forge.projects WHERE ref = $1",
+    "SELECT owner_id, org_id FROM forge.projects WHERE ref = $1",
     [ref],
   );
   if (rows.length === 0) return null;
-  if (rows[0].owner_admin_id === adminId) return "owner";
+  if (rows[0].owner_id === consoleUserId) return "owner";
   const orgId = rows[0].org_id as string | null;
   if (!orgId) return null;
   const members = await pool.query(
-    "SELECT role FROM forge.org_members WHERE org_id = $1 AND admin_id = $2",
-    [orgId, adminId],
+    "SELECT role FROM forge.org_members WHERE org_id = $1 AND console_user_id = $2",
+    [orgId, consoleUserId],
   );
   if (members.rows.length === 0) return null;
   const role = members.rows[0].role as string;
@@ -187,44 +173,38 @@ export function viewerWriteForbidden(): ApiError {
   return new ApiError(403, "viewer role is read-only: writes are not allowed");
 }
 
-/** Project refs one console account may see: the instance owner sees
- * every project; anyone else sees their own projects plus projects in
- * organizations they belong to. */
-export async function getAccessibleProjectRefs(admin: AdminIdentity): Promise<string[]> {
-  if (admin.role === "owner") {
-    const { rows } = await pool.query("SELECT ref FROM forge.projects ORDER BY created_at DESC");
-    return rows.map((r: { ref: string }) => r.ref);
-  }
+/** Project refs one console account may see: their own projects plus
+ * projects in organizations they belong to. Nobody sees every
+ * project — there is no instance owner. */
+export async function getAccessibleProjectRefs(user: ConsoleUser): Promise<string[]> {
   const { rows } = await pool.query(
     `SELECT ref FROM forge.projects
-      WHERE owner_admin_id = $1
-         OR org_id IN (SELECT org_id FROM forge.org_members WHERE admin_id = $1)
+      WHERE owner_id = $1
+         OR org_id IN (SELECT org_id FROM forge.org_members WHERE console_user_id = $1)
       ORDER BY created_at DESC`,
-    [admin.id],
+    [user.id],
   );
   return rows.map((r: { ref: string }) => r.ref);
 }
 
 /**
  * Console (dashboard) access to one project, enforced server-side.
- * The instance owner has full access to every project. Anyone else
- * needs ownership or org membership (getAdminProjectAccess); a
- * non-member gets 404 (never revealing the project exists) and an
- * org viewer gets 403 on writes. `write` defaults to "not a read
- * method" — pass it explicitly for routes whose method does not
- * describe the operation.
+ * The caller needs ownership or org membership
+ * (getConsoleProjectAccess); a non-member gets 404 (never revealing
+ * the project exists) and an org viewer gets 403 on writes. `write`
+ * defaults to "not a read method" — pass it explicitly for routes
+ * whose method does not describe the operation.
  */
 export async function requireConsoleProject(
   req: FastifyRequest,
   ref: string,
   write?: boolean,
-): Promise<{ admin: AdminIdentity; access: AdminProjectAccess | "global-owner" }> {
-  const admin = requireAdmin(req);
-  if (admin.role === "owner") return { admin, access: "global-owner" };
-  const access = await getAdminProjectAccess(admin.id, ref);
+): Promise<{ user: ConsoleUser; access: ConsoleProjectAccess }> {
+  const user = requireConsoleUser(req);
+  const access = await getConsoleProjectAccess(user.id, ref);
   if (access === null) throw notFound("project not found");
   if (access === "org-viewer" && (write ?? !isReadMethod(req))) throw viewerWriteForbidden();
-  return { admin, access };
+  return { user, access };
 }
 
 /**
@@ -232,11 +212,11 @@ export async function requireConsoleProject(
  * Accepts, in order:
  *  - `apikey: <key>` header
  *  - `Authorization: Bearer <api key>`
- *  - `Authorization: Bearer <admin JWT>` (bypasses row-level policies)
+ *  - `Authorization: Bearer <console JWT>` (bypasses row-level policies)
  *  - `Authorization: Bearer <end-user JWT>` (signed with the project secret)
  * The returned identity always pins the project; when an api key is used for
  * a different project than the URL ref, it is rejected.
- * Roles for row-level security: the project API key and the admin JWT are
+ * Roles for row-level security: the project API key and the console JWT are
  * "service" (bypass policies); the anon key is "anon"; an end-user JWT is
  * "authenticated".
  */
@@ -267,19 +247,15 @@ export async function requireProjectAccess(
     return { project, role: byKey.apiKey === token ? "service" : "anon" };
   }
 
-  // Admin JWT (signed with the admin secret) bypasses row-level policies.
-  // 6.11/6.12: the admin must own the project or belong to the org it
-  // lives in. A non-member gets 404 (same as for a project owned by
-  // another admin); an org viewer may only read — any write is 403.
-  // The instance owner bypasses all of that (full access to every
-  // project). API keys and end-user JWTs below are unaffected by org roles.
+  // Console JWT (signed with the console secret). The caller must own
+  // the project or belong to the org it lives in (6.11/6.12). A
+  // non-member gets 404 (same as for a project owned by another user);
+  // an org viewer may only read — any write is 403. API keys and
+  // end-user JWTs below are unaffected by org roles.
   try {
-    const adminPayload = jwt.verify(token, config.adminJwtSecret) as jwt.JwtPayload;
-    if (adminPayload.sub && (adminPayload.role === "owner" || adminPayload.role === "admin")) {
-      return { project, role: "service" };
-    }
-    if (adminPayload.role === "user" && adminPayload.sub) {
-      const access = await getAdminProjectAccess(String(adminPayload.sub), ref);
+    const consolePayload = jwt.verify(token, config.forgeJwtSecret) as jwt.JwtPayload;
+    if (consolePayload.sub) {
+      const access = await getConsoleProjectAccess(String(consolePayload.sub), ref);
       if (access === null) throw notFound("project not found");
       if (access === "org-viewer" && !isReadMethod(req)) throw viewerWriteForbidden();
       return { project, role: "service" };

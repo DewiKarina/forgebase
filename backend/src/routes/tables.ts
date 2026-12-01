@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import * as jwt from "jsonwebtoken";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
+import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
 import {
   badRequest,
   notFound,
@@ -10,6 +10,7 @@ import {
   qi,
   validateColumns,
   validateValue,
+  validateFilterValue,
   parseFilter,
   OP_SQL,
   ColumnDef,
@@ -82,18 +83,18 @@ async function validateReferences(
   }
 }
 
-/** Accept admin JWT OR project api key for read-only meta routes. A
- * console JWT is enforced with project ownership (the instance owner
- * sees every project); anything else falls through to project auth
- * (api key / end-user JWT). */
-async function requireAdminOrProject(req: Parameters<typeof requireProjectAccess>[0], ref: string) {
+/** Accept console JWT OR project api key for read-only meta routes.
+ * A console JWT (has `sub`, no `project` claim — end-user JWTs carry
+ * `project`) is enforced with project access; anything else falls
+ * through to project auth (api key / end-user JWT). */
+async function requireConsoleUserOrProject(req: Parameters<typeof requireProjectAccess>[0], ref: string) {
   const auth = req.headers.authorization || "";
   if (auth.startsWith("Bearer ")) {
-    const decoded = jwt.decode(auth.slice("Bearer ".length)) as { role?: unknown } | null;
-    if (
-      decoded &&
-      (decoded.role === "owner" || decoded.role === "user" || decoded.role === "admin")
-    ) {
+    const decoded = jwt.decode(auth.slice("Bearer ".length)) as {
+      sub?: unknown;
+      project?: unknown;
+    } | null;
+    if (decoded && decoded.sub && !decoded.project) {
       await requireConsoleProject(req, ref);
       return;
     }
@@ -102,12 +103,12 @@ async function requireAdminOrProject(req: Parameters<typeof requireProjectAccess
 }
 
 export function registerTableRoutes(app: FastifyInstance): void {
-  // POST /api/v1/:ref/tables (admin) {name, columns:[{name,type,nullable,references?}]} -> {table}
+  // POST /api/v1/:ref/tables (console) {name, columns:[{name,type,nullable,references?}]} -> {table}
   // A column may declare references: {table, column, onDelete} to create a
   // foreign key inside this project (cross-project FKs are not supported).
   app.post("/api/v1/:ref/tables", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.name)) throw badRequest("invalid table name (only [a-z0-9_])");
     const table = body.name as string;
@@ -158,14 +159,14 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } finally {
       client.release();
     }
-    await logAudit(admin.email, "table.create", ref, { table, columns: columns.map((c) => c.name) });
+    await logAudit(user.email, "table.create", ref, { table, columns: columns.map((c) => c.name) });
     return reply.code(201).send({ table: { name: table, columns } });
   });
 
-  // GET /api/v1/:ref/tables (admin or api key) -> [{name, columns}]
+  // GET /api/v1/:ref/tables (console or api key) -> [{name, columns}]
   app.get("/api/v1/:ref/tables", async (req) => {
     const { ref } = req.params as { ref: string };
-    await requireAdminOrProject(req, ref);
+    await requireConsoleUserOrProject(req, ref);
     await getProjectByRef(ref);
     const { rows } = await pool.query(
       "SELECT table_name, columns FROM forge.project_tables WHERE project_ref = $1 ORDER BY created_at",
@@ -174,14 +175,14 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return rows.map((r) => ({ name: r.table_name, columns: r.columns }));
   });
 
-  // DELETE /api/v1/:ref/tables/:table/schema (admin) — drop the whole table.
+  // DELETE /api/v1/:ref/tables/:table/schema (console) — drop the whole table.
   // (DELETE on the bare path is row deletion per the SPEC contract.)
   // Dropping a table also removes its row-level policies and its
   // table-scoped secrets, so nothing dangles after the drop.
   app.delete("/api/v1/:ref/tables/:table/schema", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     try {
       await pool.query(`DROP TABLE ${qi(schema(ref))}.${qi(table)}`);
@@ -200,18 +201,18 @@ export function registerTableRoutes(app: FastifyInstance): void {
       "DELETE FROM forge.project_secrets WHERE project_ref = $1 AND table_name = $2",
       [ref, table],
     );
-    await logAudit(admin.email, "table.drop", ref, { table });
+    await logAudit(user.email, "table.drop", ref, { table });
     return reply.code(204).send();
   });
 
-  // POST /api/v1/:ref/tables/:table/columns (admin) — add a column.
+  // POST /api/v1/:ref/tables/:table/columns (console) — add a column.
   // Body: {name, type, nullable?, references?}. Metadata in
   // forge.project_tables is updated in the same transaction as the
   // ALTER TABLE, so the registry never disagrees with the real schema.
   app.post("/api/v1/:ref/tables/:table/columns", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const existing = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const columns = validateColumns([body]);
@@ -247,15 +248,15 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } finally {
       client.release();
     }
-    await logAudit(admin.email, "table.column_add", ref, { table, column: col.name });
+    await logAudit(user.email, "table.column_add", ref, { table, column: col.name });
     return reply.code(201).send({ column: col });
   });
 
-  // DELETE /api/v1/:ref/tables/:table/columns/:column (admin) — drop a column.
+  // DELETE /api/v1/:ref/tables/:table/columns/:column (console) — drop a column.
   app.delete("/api/v1/:ref/tables/:table/columns/:column", async (req, reply) => {
     const { ref, table, column } = req.params as { ref: string; table: string; column: string };
     if (!isValidIdent(table) || !isValidIdent(column)) throw badRequest("invalid name");
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     if (column === "id" || column === "created_at")
       throw badRequest(`column is reserved and cannot be dropped: ${column}`);
     const existing = await getTableDef(ref, table);
@@ -279,7 +280,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } finally {
       client.release();
     }
-    await logAudit(admin.email, "table.column_drop", ref, { table, column });
+    await logAudit(user.email, "table.column_drop", ref, { table, column });
     return reply.code(204).send();
   });
 
@@ -323,11 +324,17 @@ export function registerTableRoutes(app: FastifyInstance): void {
     // filters: every other query param is <col>=eq.<val>
     const where: string[] = [];
     const params: unknown[] = [];
+    // Column defs for filter validation; `id` (uuid) and `created_at`
+    // (timestamp) are implicit columns present on every table.
+    const filterDefs = new Map<string, ColumnDef>(cols.map((c) => [c.name, c]));
+    filterDefs.set("id", { name: "id", type: "uuid", nullable: false });
+    filterDefs.set("created_at", { name: "created_at", type: "timestamp", nullable: false });
     for (const [key, raw] of Object.entries(q)) {
       if (["limit", "offset", "order", "select", "search"].includes(key)) continue;
       if (!colNames.has(key)) throw badRequest(`unknown filter column: ${key}`);
       if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
       const { op, value } = parseFilter(raw);
+      validateFilterValue(filterDefs.get(key)!, op, value);
       params.push(value);
       where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
     }
@@ -352,11 +359,19 @@ export function registerTableRoutes(app: FastifyInstance): void {
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const tbl = `${qi(schema(ref))}.${qi(table)}`;
 
-    const countRes = await pool.query(`SELECT count(*)::int AS c FROM ${tbl} ${whereSql}`, params);
-    const rowsRes = await pool.query(
-      `SELECT ${selectSql} FROM ${tbl} ${whereSql} ${orderSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, limit, offset],
-    );
+    // Safety net: any remaining invalid literal (e.g. LIKE on a uuid
+    // column) is a client error (400 via dbError), never a 500.
+    let countRes: { rows: { c: number }[] };
+    let rowsRes: { rows: Record<string, unknown>[] };
+    try {
+      countRes = await pool.query(`SELECT count(*)::int AS c FROM ${tbl} ${whereSql}`, params);
+      rowsRes = await pool.query(
+        `SELECT ${selectSql} FROM ${tbl} ${whereSql} ${orderSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, limit, offset],
+      );
+    } catch (err) {
+      throw dbError(err);
+    }
     // Column privileges: a role denied read on a column gets results
     // without that column (service role bypasses).
     const denied = await deniedReadColumns(ref, table, role);
@@ -485,12 +500,16 @@ export function buildWhere(
   const colNames = new Set(cols.map((c) => c.name));
   colNames.add("id");
   colNames.add("created_at");
+  const filterDefs = new Map<string, ColumnDef>(cols.map((c) => [c.name, c]));
+  filterDefs.set("id", { name: "id", type: "uuid", nullable: false });
+  filterDefs.set("created_at", { name: "created_at", type: "timestamp", nullable: false });
   const where: string[] = [];
   for (const [key, raw] of Object.entries(q)) {
     if (["limit", "offset", "order", "select"].includes(key)) continue;
     if (!colNames.has(key)) throw badRequest(`unknown filter column: ${key}`);
     if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
     const { op, value } = parseFilter(raw);
+    validateFilterValue(filterDefs.get(key)!, op, value);
     params.push(value);
     where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
   }

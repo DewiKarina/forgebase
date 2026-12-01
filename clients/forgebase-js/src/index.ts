@@ -45,7 +45,7 @@ export interface Session {
 interface ClientState {
   baseUrl: string;
   apiKey: string | null;
-  adminToken: string | null;
+  consoleToken: string | null;
   userToken: string | null;
   /** Project ref — every project-scoped URL is built from this. */
   ref: string;
@@ -56,7 +56,7 @@ interface ClientState {
 async function request<T>(
   state: ClientState,
   path: string,
-  init: RequestInit & { token?: "user" | "admin" | "apikey" | "none" } = {},
+  init: RequestInit & { token?: "user" | "console" | "apikey" | "none" } = {},
 ): Promise<FbResult<T>> {
   const { token = "apikey", ...fetchInit } = init;
   const headers = new Headers(fetchInit.headers);
@@ -67,8 +67,8 @@ async function request<T>(
   }
   if (token === "user" && state.userToken) {
     headers.set("Authorization", `Bearer ${state.userToken}`);
-  } else if (token === "admin" && state.adminToken) {
-    headers.set("Authorization", `Bearer ${state.adminToken}`);
+  } else if (token === "console" && state.consoleToken) {
+    headers.set("Authorization", `Bearer ${state.consoleToken}`);
   } else if (token === "apikey" && state.apiKey) {
     headers.set("apikey", state.apiKey);
   }
@@ -362,13 +362,13 @@ export class ForgeBaseClient {
   readonly storage: StorageClient;
   readonly functions: FunctionsClient;
   readonly realtime: RealtimeClient;
-  readonly admin: AdminClient;
+  readonly console: ConsoleClient;
 
-  constructor(baseUrl: string, apiKey: string | null, projectRef: string, adminToken: string | null = null) {
+  constructor(baseUrl: string, apiKey: string | null, projectRef: string, consoleToken: string | null = null) {
     this.state = {
       baseUrl: baseUrl.replace(/\/$/, ""),
       apiKey,
-      adminToken,
+      consoleToken,
       userToken: null,
       ref: projectRef,
       onAuthStateChange: null,
@@ -377,7 +377,7 @@ export class ForgeBaseClient {
     this.storage = new StorageClient(this.state);
     this.functions = new FunctionsClient(this.state);
     this.realtime = new RealtimeClient(this.state);
-    this.admin = new AdminClient(this.state);
+    this.console = new ConsoleClient(this.state);
   }
 
   /** The current end-user session (null when signed out). */
@@ -397,9 +397,9 @@ export class ForgeBaseClient {
     return new RealtimeChannel(this.state, table);
   }
 
-  /** Set (or clear) the admin JWT used by `client.admin.*`. */
-  setAdminToken(token: string | null): void {
-    this.state.adminToken = token;
+  /** Set (or clear) the console JWT used by `client.console.*`. */
+  setConsoleToken(token: string | null): void {
+    this.state.consoleToken = token;
   }
 }
 
@@ -576,7 +576,7 @@ export class StorageClient {
   async createBucket(name: string, isPublic = false): Promise<FbResult<unknown>> {
     return request(this.state, `/storage/v1/${this.state.ref}/buckets`, {
       method: "POST",
-      token: "admin",
+      token: "console",
       body: JSON.stringify({ name, public: isPublic }),
     });
   }
@@ -601,12 +601,12 @@ export class RealtimeClient {
   }
 }
 
-/** Admin operations — require an admin JWT (see createAdminClient). */
-export class AdminClient {
+/** Console operations — require a console JWT (see createConsoleClient). */
+export class ConsoleClient {
   constructor(private state: ClientState) {}
 
   async listProjects(): Promise<FbResult<Array<{ ref: string; name: string; created_at: string }>>> {
-    return request(this.state, "/projects", { token: "admin" });
+    return request(this.state, "/projects", { token: "console" });
   }
 
   async createProject(name: string): Promise<
@@ -614,34 +614,34 @@ export class AdminClient {
   > {
     return request(this.state, "/projects", {
       method: "POST",
-      token: "admin",
+      token: "console",
       body: JSON.stringify({ name }),
     });
   }
 
   async deleteProject(ref: string): Promise<FbResult<unknown>> {
-    return request(this.state, `/projects/${ref}`, { method: "DELETE", token: "admin" });
+    return request(this.state, `/projects/${ref}`, { method: "DELETE", token: "console" });
   }
 
-  /** Run SQL as admin (read-only unless allowWrite is set). */
+  /** Run SQL as a console user (read-only unless allowWrite is set). */
   async sql(
     sql: string,
     opts: { allowWrite?: boolean; projectRef?: string } = {},
   ): Promise<FbResult<{ columns: string[]; rows: unknown[]; rowCount: number }>> {
     return request(this.state, "/api/v1/sql", {
       method: "POST",
-      token: "admin",
+      token: "console",
       body: JSON.stringify({ sql, ...opts }),
     });
   }
 
   async listUsers(projectRef: string): Promise<FbResult<{ data: AuthUser[]; count: number }>> {
-    return request(this.state, `/auth/${projectRef}/users`, { token: "admin" });
+    return request(this.state, `/auth/${projectRef}/users`, { token: "console" });
   }
 
   async getAuditLog(projectRef?: string): Promise<FbResult<{ data: unknown[]; count: number }>> {
     const q = projectRef ? `?project_ref=${encodeURIComponent(projectRef)}` : "";
-    return request(this.state, `/api/v1/audit${q}`, { token: "admin" });
+    return request(this.state, `/api/v1/audit${q}`, { token: "console" });
   }
 }
 
@@ -650,12 +650,12 @@ export function createClient(baseUrl: string, projectRef: string, apiKey?: strin
   return new ForgeBaseClient(baseUrl, apiKey ?? null, projectRef);
 }
 
-/** Admin client: same API, plus `client.admin.*` (needs an admin JWT). */
-export function createAdminClient(
+/** Console client: same API, plus `client.console.*` (needs a console JWT). */
+export function createConsoleClient(
   baseUrl: string,
   projectRef: string,
-  adminToken: string,
+  consoleToken: string,
   apiKey?: string,
 ): ForgeBaseClient {
-  return new ForgeBaseClient(baseUrl, apiKey ?? null, projectRef, adminToken);
+  return new ForgeBaseClient(baseUrl, apiKey ?? null, projectRef, consoleToken);
 }

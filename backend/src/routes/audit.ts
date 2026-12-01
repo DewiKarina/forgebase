@@ -1,16 +1,16 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getAccessibleProjectRefs } from "../auth";
+import { requireConsoleUser, getAccessibleProjectRefs } from "../auth";
 
 /**
- * Audit log for admin writes. Every admin write (table create/drop/alter,
+ * Audit log for console writes. Every console write (table create/drop/alter,
  * policy change, key rotation, secret set/delete, user delete, SQL write)
  * is recorded here. Audit writes are best-effort: if the insert fails it
- * is logged to the console and never fails the admin action itself.
+ * is logged to the console and never fails the console action itself.
  * End-user reads are never audited.
  */
 export async function logAudit(
-  adminEmail: string,
+  consoleEmail: string,
   action: string,
   projectRef: string | null,
   details: Record<string, unknown>,
@@ -18,9 +18,9 @@ export async function logAudit(
   let auditId: string | null = null;
   try {
     const { rows } = await pool.query(
-      `INSERT INTO forge.audit_log (admin_email, action, project_ref, details)
+      `INSERT INTO forge.audit_log (console_email, action, project_ref, details)
        VALUES ($1,$2,$3,$4) RETURNING id`,
-      [adminEmail, action, projectRef, JSON.stringify(details)],
+      [consoleEmail, action, projectRef, JSON.stringify(details)],
     );
     auditId = rows[0]?.id ?? null;
   } catch (err) {
@@ -30,11 +30,11 @@ export async function logAudit(
   }
   // 6.8 Log drains: forward the entry to every active drain for this
   // project. Fire-and-forget — a drain failure never fails the audit
-  // write or the admin action that produced it.
+  // write or the console action that produced it.
   if (projectRef) {
     void deliverAuditToDrains({
       id: auditId,
-      admin_email: adminEmail,
+      console_email: consoleEmail,
       action,
       project_ref: projectRef,
       details,
@@ -45,7 +45,7 @@ export async function logAudit(
 
 export interface AuditEntry {
   id: string | null;
-  admin_email: string;
+  console_email: string;
   action: string;
   project_ref: string;
   details: Record<string, unknown>;
@@ -62,7 +62,7 @@ interface LogDrainRow {
 /**
  * 6.8 Log drains: POST one audit entry (as a one-element JSON batch) to
  * every active drain configured for the entry's project, and record each
- * delivery attempt. Drain URLs are admin-configured, so they may point
+ * delivery attempt. Drain URLs are console-configured, so they may point
  * at a private target on purpose (same policy as webhook URLs). This
  * function never throws — callers must not let a drain break the
  * request that produced the audit entry.
@@ -82,7 +82,7 @@ export async function deliverAuditToDrains(entry: AuditEntry): Promise<void> {
   const body = JSON.stringify([
     {
       id: entry.id,
-      admin_email: entry.admin_email,
+      console_email: entry.console_email,
       action: entry.action,
       project_ref: entry.project_ref,
       details: entry.details,
@@ -128,7 +128,7 @@ export async function testLogDrain(
   const body = JSON.stringify([
     {
       id: null,
-      admin_email: "test@forgebase.local",
+      console_email: "test@forgebase.local",
       action: "log_drain.test",
       project_ref: projectRef,
       details: { test: true },
@@ -153,10 +153,10 @@ export async function testLogDrain(
 }
 
 export function registerAuditRoutes(app: FastifyInstance): void {
-  // GET /api/v1/audit (admin, paginated) — newest first.
+  // GET /api/v1/audit (console, paginated) — newest first.
   // Optional ?project_ref= filter.
   app.get("/api/v1/audit", async (req) => {
-    const admin = requireAdmin(req);
+    const user = requireConsoleUser(req);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const offsetRaw = Number(q.offset ?? 0);
@@ -164,10 +164,9 @@ export function registerAuditRoutes(app: FastifyInstance): void {
     const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
     const where: string[] = [];
     const params: unknown[] = [];
-    // Regular users only see audit entries for projects they can access;
-    // the instance owner sees everything.
-    if (admin.role !== "owner") {
-      const refs = await getAccessibleProjectRefs(admin);
+    // A user only sees audit entries for projects they can access.
+    {
+      const refs = await getAccessibleProjectRefs(user);
       params.push(refs);
       where.push(`project_ref = ANY($${params.length})`);
     }
@@ -181,7 +180,7 @@ export function registerAuditRoutes(app: FastifyInstance): void {
       params,
     );
     const { rows } = await pool.query(
-      `SELECT id, admin_email, action, project_ref, details, created_at
+      `SELECT id, console_email, action, project_ref, details, created_at
          FROM forge.audit_log ${whereSql}
         ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],

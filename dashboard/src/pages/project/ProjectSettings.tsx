@@ -127,7 +127,7 @@ export default function ProjectSettings({ project, apiKey, anonKey, onKeysSaved 
   }
 
   // Log drains (6.8): audit entries POSTed as JSON batches to an
-  // admin-configured HTTP endpoint. The secret header value is stored
+  // console-configured HTTP endpoint. The secret header value is stored
   // server-side and never returned by the API.
   const [drains, setDrains] = useState<LogDrain[]>([]);
   const [drainsLoading, setDrainsLoading] = useState(true);
@@ -481,7 +481,7 @@ export default function ProjectSettings({ project, apiKey, anonKey, onKeysSaved 
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
           Every audit entry for this project is POSTed as a JSON batch to each drain URL,
           with an optional secret header. Deliveries are fire-and-forget and never fail
-          the original admin action. Drain URLs are admin-configured, so they may point
+          the original console action. Drain URLs are console-configured, so they may point
           at a private target on purpose (for example a local receiver during
           development) — the same policy as webhook URLs. The secret header value is
           stored server-side and never shown again after creation.

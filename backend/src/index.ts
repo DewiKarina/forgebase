@@ -8,7 +8,7 @@ import { loadEnv, config } from "./env";
 import { pool, closeDb } from "./db";
 import { ApiError } from "./util";
 import { attachRealtime } from "./realtime";
-import { registerAdminRoutes, registerProjectRoutes } from "./routes/admin";
+import { registerConsoleRoutes, registerProjectRoutes } from "./routes/console";
 import { registerTableRoutes } from "./routes/tables";
 import { registerProjectAuthRoutes } from "./routes/projectAuth";
 import { registerStorageRoutes } from "./routes/storage";
@@ -49,7 +49,7 @@ async function main(): Promise<void> {
 
   // Rate limiting: RATE_LIMIT_GLOBAL req/min per IP everywhere,
   // RATE_LIMIT_AUTH req/min on the auth routes (route-level config in
-  // admin.ts / projectAuth.ts / googleAuth.ts). 0 disables a bucket.
+  // console.ts / projectAuth.ts / googleAuth.ts). 0 disables a bucket.
   await app.register(rateLimit, {
     global: true,
     max: config.rateLimitGlobal || 1000000,
@@ -119,7 +119,7 @@ async function main(): Promise<void> {
 
   // 6.4 SSL enforcement (only when FORCE_HTTPS=true): redirect plain
   // HTTP to HTTPS + HSTS header. 6.3 + 6.11: IP allowlist and org-role
-  // enforcement for project-scoped admin-JWT routes. Both hooks are
+  // enforcement for project-scoped console-JWT routes. Both hooks are
   // registered before any route, so they apply to every route.
   registerHttpsEnforcement(app);
   app.addHook("preHandler", enforceProjectGuards);
@@ -127,7 +127,7 @@ async function main(): Promise<void> {
   // visibility) — same "hook before routes" pattern as the guards above.
   app.addHook("preHandler", enforceStorageSettings);
 
-  registerAdminRoutes(app);
+  registerConsoleRoutes(app);
   registerProjectRoutes(app);
   registerTableRoutes(app);
   registerProjectAuthRoutes(app);

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject } from "../auth";
+import { requireConsoleUser, requireConsoleProject } from "../auth";
 import { badRequest } from "../util";
 
 /**
@@ -10,11 +10,11 @@ import { badRequest } from "../util";
  *   type=function (default): forge.function_logs — every edge-function
  *     invocation's console output (5.4). Filters: ?function=<slug>,
  *     ?level=info|error, ?trigger=manual|cron|hook.
- *   type=audit: forge.audit_log — every audited admin write.
- *     Filters: ?action=<action>, ?admin_email=<email>.
+ *   type=audit: forge.audit_log — every audited console write.
+ *     Filters: ?action=<action>, ?console_email=<email>.
  *
  * Both kinds share limit/offset (max 100) and return
- * {type, data, count, limit, offset}. Admin only.
+ * {type, data, count, limit, offset}. Console-user only.
  */
 export function registerLogRoutes(app: FastifyInstance): void {
   app.get("/api/v1/:ref/logs", async (req) => {
@@ -66,9 +66,9 @@ export function registerLogRoutes(app: FastifyInstance): void {
       params.push(q.action);
       where.push(`action = $${params.length}`);
     }
-    if (typeof q.admin_email === "string" && q.admin_email) {
-      params.push(q.admin_email);
-      where.push(`admin_email = $${params.length}`);
+    if (typeof q.console_email === "string" && q.console_email) {
+      params.push(q.console_email);
+      where.push(`console_email = $${params.length}`);
     }
     const whereSql = `WHERE ${where.join(" AND ")}`;
     const countRes = await pool.query(
@@ -76,7 +76,7 @@ export function registerLogRoutes(app: FastifyInstance): void {
       params,
     );
     const { rows } = await pool.query(
-      `SELECT id, admin_email, action, project_ref, details, created_at
+      `SELECT id, console_email, action, project_ref, details, created_at
          FROM forge.audit_log ${whereSql}
         ORDER BY created_at DESC, id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],

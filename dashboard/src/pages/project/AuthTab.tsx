@@ -53,7 +53,7 @@ export default function AuthTab({ ref }: { ref: string }) {
   const [me, setMe] = useState<unknown>(null);
   const [lastResult, setLastResult] = useState<unknown>(null);
 
-  // Admin end-user list (paginated).
+  // Console end-user list (paginated).
   const [users, setUsers] = useState<EndUserRow[]>([]);
   const [usersCount, setUsersCount] = useState(0);
   const [usersLoading, setUsersLoading] = useState(true);
@@ -225,7 +225,7 @@ export default function AuthTab({ ref }: { ref: string }) {
     try {
       const res = await api<{ user: unknown; token: string }>(`/auth/${ref}/${mode}`, {
         method: 'POST',
-        admin: false,
+        console: false,
         body: { email, password },
       });
       setUserToken(res.token);
@@ -243,7 +243,7 @@ export default function AuthTab({ ref }: { ref: string }) {
     setError(null);
     setLoading(true);
     try {
-      const res = await api<{ user: unknown }>(`/auth/${ref}/me`, { admin: false, userToken });
+      const res = await api<{ user: unknown }>(`/auth/${ref}/me`, { console: false, userToken });
       setMe(res.user ?? res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'GET /me failed');
@@ -469,7 +469,7 @@ curl -X POST -H "Authorization: Bearer <USER_JWT>" -H "Content-Type: application
             </ul>
           )}
           <p className="mt-3 text-xs text-zinc-500">
-            Admin list via GET /auth/{ref}/users (paginated, no password hashes). Banned users
+            Console list via GET /auth/{ref}/users (paginated, no password hashes). Banned users
             cannot log in (401). Deleting a user removes their account and sessions; their
             existing JWT stops working on the next /me check.
           </p>
@@ -657,12 +657,12 @@ curl -X POST -H "Content-Type: application/json" \\
 # Current user (end-user JWT)
 curl -H "Authorization: Bearer <USER_JWT>" ${API_URL}/auth/${ref}/me
 
-# Ban / change password / merge metadata (admin)
-curl -X PATCH -H "Authorization: Bearer <ADMIN_JWT>" \\
+# Ban / change password / merge metadata (console)
+curl -X PATCH -H "Authorization: Bearer <CONSOLE_JWT>" \\
   -H "Content-Type: application/json" \\
   -d '{"banned":true}' ${API_URL}/auth/${ref}/users/<user-id>
 
-# Sessions (user JWT: own; admin: ?user_id= for any user)
+# Sessions (user JWT: own; console: ?user_id= for any user)
 curl -H "Authorization: Bearer <USER_JWT>" ${API_URL}/auth/${ref}/sessions
 curl -X DELETE -H "Authorization: Bearer <USER_JWT>" \\
   ${API_URL}/auth/${ref}/sessions/<session-id>`}

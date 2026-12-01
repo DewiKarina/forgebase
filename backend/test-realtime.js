@@ -3,7 +3,7 @@
 //   [RT_GROUP=changes|broadcast|presence|auth|dbcast]
 // Without RT_GROUP runs all groups in one process. Merged into test-e2e.sh
 // as steps 90-94 (one RT_GROUP per step). Requires: backend running on
-// :3000 + Postgres up. Each group creates its own admin, project and table,
+// :3000 + Postgres up. Each group creates its own console user, project and table,
 // then deletes the project at the end.
 const WebSocket = require("ws");
 
@@ -66,15 +66,15 @@ async function api(path, { method = "GET", token, apiKey, body } = {}) {
 
 async function setup() {
   const email = `rt-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@forgebase.local`;
-  const { data: signup } = await api("/auth/admin/signup", {
+  const { data: signup } = await api("/auth/signup", {
     method: "POST",
-    body: { email, password: "RtTest123" },
+    body: { email, password: "RtTest123456" },
   });
-  if (!signup || !signup.token) throw new Error("admin signup failed: " + JSON.stringify(signup));
-  const adminToken = signup.token;
+  if (!signup || !signup.token) throw new Error("console signup failed: " + JSON.stringify(signup));
+  const consoleToken = signup.token;
   const { data: proj } = await api("/projects", {
     method: "POST",
-    token: adminToken,
+    token: consoleToken,
     body: { name: "Realtime Test" },
   });
   const ref = proj.ref;
@@ -82,7 +82,7 @@ async function setup() {
   const anonKey = proj.anonKey;
   const { status: tableStatus } = await api(`/api/v1/${ref}/tables`, {
     method: "POST",
-    token: adminToken,
+    token: consoleToken,
     body: {
       name: "todos",
       columns: [
@@ -92,7 +92,7 @@ async function setup() {
     },
   });
   check("setup table", tableStatus === 201, `HTTP ${tableStatus}`);
-  return { adminToken, ref, apiKey, anonKey };
+  return { consoleToken, ref, apiKey, anonKey };
 }
 
 async function cleanup(ctx, sockets) {
@@ -103,7 +103,7 @@ async function cleanup(ctx, sockets) {
       /* already closed */
     }
   }
-  const { status: delStatus } = await api(`/projects/${ctx.ref}`, { method: "DELETE", token: ctx.adminToken });
+  const { status: delStatus } = await api(`/projects/${ctx.ref}`, { method: "DELETE", token: ctx.consoleToken });
   check("cleanup delete project", delStatus === 204, `HTTP ${delStatus}`);
 }
 
@@ -240,7 +240,7 @@ async function groupAuth() {
     );
     await api(`/api/v1/${ctx.ref}/tables/todos/policies`, {
       method: "POST",
-      token: ctx.adminToken,
+      token: ctx.consoleToken,
       body: { role: "anon", operation: "select", allowed: false },
     });
     wsD.send(JSON.stringify({ type: "subscribe", project: ctx.ref, table: "todos" }));
@@ -251,9 +251,9 @@ async function groupAuth() {
         3000,
       ),
     );
-    const { data: policies } = await api(`/api/v1/${ctx.ref}/tables/todos/policies`, { token: ctx.adminToken });
+    const { data: policies } = await api(`/api/v1/${ctx.ref}/tables/todos/policies`, { token: ctx.consoleToken });
     const policyId = policies.find((p) => p.role === "anon" && p.operation === "select")?.id;
-    await api(`/api/v1/${ctx.ref}/tables/todos/policies/${policyId}`, { method: "DELETE", token: ctx.adminToken });
+    await api(`/api/v1/${ctx.ref}/tables/todos/policies/${policyId}`, { method: "DELETE", token: ctx.consoleToken });
     wsD.send(JSON.stringify({ type: "subscribe", project: ctx.ref, table: "todos" }));
     check(
       "subscribe works after policy removed",

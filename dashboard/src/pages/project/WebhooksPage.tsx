@@ -128,7 +128,7 @@ export default function WebhooksPage({ ref }: { ref: string }) {
           the URL with an <code className="font-mono">X-ForgeBase-Signature</code> header — the
           hex HMAC-SHA256 of the raw body with your secret. Delivery is retried 3 times and
           never fails the original write. The secret is stored server-side and never shown
-          again after creation. Webhook URLs are admin-configured, so they may point at a
+          again after creation. Webhook URLs are console-configured, so they may point at a
           private target on purpose (e.g. a local receiver during development).
         </p>
         <form onSubmit={create} className="space-y-3">

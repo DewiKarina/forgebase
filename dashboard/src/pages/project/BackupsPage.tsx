@@ -4,7 +4,7 @@
 // Restore drops the project schema and recreates it from the backup.
 
 import { useCallback, useEffect, useState } from 'react';
-import { api, getAdminToken, API_URL, type ProjectBackup } from '../../lib/api';
+import { api, getConsoleToken, API_URL, type ProjectBackup } from '../../lib/api';
 import { Button, Card, ErrorBox, Spinner } from '../../components/ui';
 
 function formatBytes(n: number): string {
@@ -15,7 +15,7 @@ function formatBytes(n: number): string {
 }
 
 async function downloadBackup(ref: string, id: string, file: 'db' | 'storage') {
-  const token = getAdminToken();
+  const token = getConsoleToken();
   const res = await fetch(`${API_URL}/api/v1/${ref}/backups/${id}/download?file=${file}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });

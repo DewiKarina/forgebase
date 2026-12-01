@@ -6,7 +6,7 @@ import { pool } from "../db";
 import {
   hashPassword,
   getProjectByRef,
-  requireAdmin,
+  requireConsoleUser,
   requireConsoleProject,
   requireEndUser,
   issueUserSession,
@@ -525,7 +525,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     },
   );
 
-  // ---- 2.13 Email templates (admin) ---------------------------------
+  // ---- 2.13 Email templates (console) ---------------------------------
   app.get("/api/v1/:ref/email-templates", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -544,7 +544,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/email-templates", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const kind = body.kind as string;
     if (kind !== "confirm" && kind !== "reset" && kind !== "magic")
@@ -560,24 +560,24 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
        RETURNING kind, subject, body, updated_at`,
       [ref, kind, body.subject, body.body],
     );
-    await logAudit(admin.email, "email-template.set", ref, { kind });
+    await logAudit(user.email, "email-template.set", ref, { kind });
     return reply.code(201).send({ ...rows[0], custom: true });
   });
 
   app.delete("/api/v1/:ref/email-templates/:kind", async (req, reply) => {
     const { ref, kind } = req.params as { ref: string; kind: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     if (kind !== "confirm" && kind !== "reset" && kind !== "magic")
       throw badRequest("kind must be confirm, reset or magic");
     await pool.query("DELETE FROM forge.email_templates WHERE project_ref = $1 AND kind = $2", [
       ref,
       kind,
     ]);
-    await logAudit(admin.email, "email-template.delete", ref, { kind });
+    await logAudit(user.email, "email-template.delete", ref, { kind });
     return reply.code(204).send();
   });
 
-  // ---- Outbox (admin, dev mode) --------------------------------------
+  // ---- Outbox (console, dev mode) --------------------------------------
   app.get("/api/v1/:ref/outbox", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -592,7 +592,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // ---- 2.9 Auth hooks (admin) -----------------------------------------
+  // ---- 2.9 Auth hooks (console) -----------------------------------------
   app.get("/api/v1/:ref/auth-hooks", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -605,7 +605,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/auth-hooks", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const event = body.event as string;
     if (event !== "signup" && event !== "login" && event !== "password_reset")
@@ -624,19 +624,19 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
       [ref, event, body.function_slug],
     );
     if (rows.length === 0) throw new ApiError(409, "hook already exists");
-    await logAudit(admin.email, "auth-hook.create", ref, { event, function_slug: body.function_slug });
+    await logAudit(user.email, "auth-hook.create", ref, { event, function_slug: body.function_slug });
     return reply.code(201).send(rows[0]);
   });
 
   app.delete("/api/v1/:ref/auth-hooks/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.auth_hooks WHERE id = $1 AND project_ref = $2 RETURNING id",
       [id, ref],
     );
     if (rows.length === 0) throw notFound("hook not found");
-    await logAudit(admin.email, "auth-hook.delete", ref, { hook_id: id });
+    await logAudit(user.email, "auth-hook.delete", ref, { hook_id: id });
     return reply.code(204).send();
   });
 
@@ -656,21 +656,21 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   });
 
   // ---- 2.12 Sessions ---------------------------------------------------
-  // GET /auth/:ref/sessions — end-user JWT: own sessions. Admin JWT:
+  // GET /auth/:ref/sessions — end-user JWT: own sessions. Console JWT:
   // any user's sessions via ?user_id=, or all project sessions.
   app.get("/auth/:ref/sessions", async (req) => {
     const { ref } = req.params as { ref: string };
     await getProjectByRef(ref);
     const q = req.query as Record<string, string | undefined>;
-    let admin: { id: string; email: string } | null = null;
+    let user: { id: string; email: string } | null = null;
     try {
-      admin = (await requireConsoleProject(req, ref)).admin;
+      user = (await requireConsoleProject(req, ref)).user;
     } catch {
-      admin = null;
+      user = null;
     }
     let where = "project_ref = $1";
     const params: unknown[] = [ref];
-    if (admin) {
+    if (user) {
       if (q.user_id) {
         where += " AND user_id = $2";
         params.push(q.user_id);
@@ -688,19 +688,19 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // DELETE /auth/:ref/sessions/:id — revoke a session (own, or any for admin).
+  // DELETE /auth/:ref/sessions/:id — revoke a session (own, or any for a project owner).
   app.delete("/auth/:ref/sessions/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
     await getProjectByRef(ref);
-    let admin: { id: string; email: string } | null = null;
+    let user: { id: string; email: string } | null = null;
     try {
-      admin = (await requireConsoleProject(req, ref)).admin;
+      user = (await requireConsoleProject(req, ref)).user;
     } catch {
-      admin = null;
+      user = null;
     }
     let sql = "UPDATE forge.user_sessions SET revoked_at = now() WHERE id = $1 AND project_ref = $2 AND revoked_at IS NULL";
     const params: unknown[] = [id, ref];
-    if (!admin) {
+    if (!user) {
       const identity = await requireEndUser(req, ref);
       sql += " AND user_id = $3";
       params.push(identity.userId);

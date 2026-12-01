@@ -45,7 +45,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
       await api(`/storage/v1/${ref}/buckets/${selected}/${encodeURIComponent(name)}`, {
         method: 'DELETE',
         apiKey,
-        admin: false,
+        console: false,
       });
       await loadFiles();
     } catch (err) {
@@ -76,9 +76,9 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
   const loadFiles = useCallback(async () => {
     if (!selected) return;
     // Verified live: the files-list endpoint accepts ONLY the project API
-    // key — an admin JWT is rejected with 401 "invalid api key or token".
+    // key — an console JWT is rejected with 401 "invalid api key or token".
     if (!apiKey) {
-      setFilesError('A project API key is required to list files (the admin JWT is rejected here). Paste it in the API Docs tab.');
+      setFilesError('A project API key is required to list files (the console JWT is rejected here). Paste it in the API Docs tab.');
       return;
     }
     setFilesLoading(true);
@@ -92,7 +92,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
       const qs = params.toString();
       const list = await api<StorageFile[] | { files: StorageFile[] }>(
         `/storage/v1/${ref}/buckets/${selected}/files${qs ? `?${qs}` : ''}`,
-        { apiKey, admin: false },
+        { apiKey, console: false },
       );
       setFiles(Array.isArray(list) ? list : list.files ?? []);
     } catch (err) {
@@ -153,7 +153,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
     try {
       const res = await api<SignedUrl>(
         `/storage/v1/${ref}/buckets/${selected}/signed-url`,
-        { method: 'POST', apiKey, admin: false, body: { path: name, expires_in: Number(signedExpiry) || 3600 } },
+        { method: 'POST', apiKey, console: false, body: { path: name, expires_in: Number(signedExpiry) || 3600 } },
       );
       setSignedUrls((prev) => ({ ...prev, [name]: res }));
     } catch (err) {
@@ -172,7 +172,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
       {
         method: 'POST',
         apiKey,
-        admin: false,
+        console: false,
         body: { path: file.name, total_size: file.size, total_chunks: totalChunks, chunk_size: CHUNK_SIZE, mime: file.type || undefined },
       },
     );
@@ -180,7 +180,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
     // Resume support: ask the server which chunks are already stored.
     const status = await api<{ missing_chunks: number[] }>(
       `/storage/v1/${ref}/buckets/${bucket}/resumable/${uploadId}`,
-      { apiKey, admin: false },
+      { apiKey, console: false },
     );
     const missing = new Set(status.missing_chunks);
     let done = totalChunks - missing.size;
@@ -206,7 +206,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
     }
     const result = await api(
       `/storage/v1/${ref}/buckets/${bucket}/resumable/${uploadId}/complete`,
-      { method: 'POST', apiKey, admin: false },
+      { method: 'POST', apiKey, console: false },
     );
     return result;
   }
@@ -258,7 +258,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
         form.append('file', file);
         res = await api<{ path: string; url: string }>(
           `/storage/v1/${ref}/buckets/${selected}/upload`,
-          { method: 'POST', apiKey, admin: false, body: form, form: true },
+          { method: 'POST', apiKey, console: false, body: form, form: true },
         );
       }
       setUploadResult(res);
@@ -539,7 +539,7 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
               <p className="mt-3 text-xs leading-relaxed text-zinc-500">
                 A policy overrides the bucket default for that role: deny read blocks even public
                 downloads for that role, allow read opens a private bucket to that role. The
-                project API key and admin JWT always bypass policies.
+                project API key and console JWT always bypass policies.
               </p>
             </Card>
           </div>

@@ -26,7 +26,7 @@ export default function GraphqlPage({ ref, apiKey }: { ref: string; apiKey: stri
       const res = await api<unknown>(`/graphql/v1/${ref}`, {
         method: 'POST',
         apiKey: apiKey ?? undefined,
-        admin: apiKey ? false : true,
+        console: apiKey ? false : true,
         body: { query },
       });
       setResult(res);
@@ -70,7 +70,7 @@ export default function GraphqlPage({ ref, apiKey }: { ref: string; apiKey: stri
           <ErrorBox error={error} />
           {!apiKey && (
             <p className="text-xs text-amber-300">
-              No project API key saved in this browser — this query runs with your admin JWT
+              No project API key saved in this browser — this query runs with your console JWT
               (service role, bypasses policies). Paste a key in the API Docs tab to query as
               the project instead.
             </p>

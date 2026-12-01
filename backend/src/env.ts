@@ -35,23 +35,37 @@ export const config = {
   databaseUrl:
     process.env.DATABASE_URL ||
     "postgres://forgebase:forgebase123@localhost:5432/forgebase",
-  adminJwtSecret: requireAdminJwtSecret(),
+  forgeJwtSecret: requireForgeJwtSecret(),
   storageDir: path.resolve(
     __dirname,
     "..",
     process.env.STORAGE_DIR || "../data/storage",
   ),
-  // Google OAuth for admin sign-in (optional). When any of these is
-  // unset, the Google endpoints answer 501 "Google OAuth not configured"
-  // instead of crashing or faking a login.
+  // Google OAuth for console sign-in (optional). When the client ID or
+  // secret is unset, the Google endpoints answer 501 "Google OAuth not
+  // configured" instead of crashing or faking a login. GOOGLE_REDIRECT_URI
+  // defaults to the console callback URL on this instance's public URL
+  // (publicBaseUrl() + /auth/google/callback) — register exactly that
+  // URI in Google Cloud Console. GOOGLE_TOKEN_URL / GOOGLE_USERINFO_URL /
+  // GOOGLE_JWKS_URL are test hooks: they default to Google's real
+  // endpoints and are only overridden in tests to point at a mock.
   googleClientId: process.env.GOOGLE_CLIENT_ID || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
   googleRedirectUri: process.env.GOOGLE_REDIRECT_URI || "",
-  // GitHub OAuth for admin sign-in (optional). Same 501-when-unset
-  // behaviour as Google (see githubAuth.ts).
+  googleTokenUrl: process.env.GOOGLE_TOKEN_URL || "https://oauth2.googleapis.com/token",
+  googleUserinfoUrl:
+    process.env.GOOGLE_USERINFO_URL || "https://openidconnect.googleapis.com/v1/userinfo",
+  googleJwksUrl:
+    process.env.GOOGLE_JWKS_URL || "https://www.googleapis.com/oauth2/v3/certs",
+  // GitHub OAuth for console sign-in (optional). Same 501-when-unset
+  // behaviour as Google (see githubAuth.ts). GITHUB_TOKEN_URL /
+  // GITHUB_EMAILS_URL are test hooks like the Google ones above.
   githubClientId: process.env.GITHUB_CLIENT_ID || "",
   githubClientSecret: process.env.GITHUB_CLIENT_SECRET || "",
   githubRedirectUri: process.env.GITHUB_REDIRECT_URI || "",
+  githubTokenUrl:
+    process.env.GITHUB_TOKEN_URL || "https://github.com/login/oauth/access_token",
+  githubEmailsUrl: process.env.GITHUB_EMAILS_URL || "https://api.github.com/user/emails",
   // Outgoing mail (optional). When SMTP_HOST is unset, auth emails are
   // queued in forge.outbox instead of sent (dev mode, see mailer in
   // routes/authExtras.ts). SMTP_FROM is the From: header when sending.
@@ -69,7 +83,7 @@ export const config = {
   // Public base URL used to build the links inside auth emails
   // (password reset / magic link). Defaults to the backend itself.
   publicUrl: process.env.PUBLIC_URL || "",
-  // URL the Google callback redirects to with the admin tokens in the
+  // URL the Google callback redirects to with the console tokens in the
   // URL fragment (the dashboard Login page reads them). Defaults to "/".
   frontendUrl: process.env.FRONTEND_URL || "",
   // 6.2 Custom domain: the public domain of this ForgeBase instance
@@ -96,6 +110,18 @@ export const config = {
   })(),
 };
 
+// Default OAuth redirect URIs: when the buyer sets only the client ID
+// and secret, the callback defaults to this instance's public console
+// callback URL. (Computed here, after `config` exists, because
+// publicBaseUrl() reads `config` — and before the `*Configured` checks
+// below, which depend on the redirect URI being set.)
+if (!config.googleRedirectUri) {
+  config.googleRedirectUri = `${publicBaseUrl()}/auth/google/callback`;
+}
+if (!config.githubRedirectUri) {
+  config.githubRedirectUri = `${publicBaseUrl()}/auth/github/callback`;
+}
+
 export const googleOAuthConfigured: boolean = Boolean(
   config.googleClientId && config.googleClientSecret && config.googleRedirectUri,
 );
@@ -118,15 +144,15 @@ export function publicBaseUrl(): string {
 }
 
 /**
- * Live-site guard: the admin JWT secret must be a real, private secret.
+ * Live-site guard: the console JWT secret must be a real, private secret.
  * The shipped placeholder ("change-me-...") is public knowledge — anyone
- * who knows it can forge an admin token. Refuse to start with a missing,
+ * who knows it can forge an console token. Refuse to start with a missing,
  * placeholder, or short secret unless local development explicitly opts
  * in with ALLOW_INSECURE_DEFAULTS=true. Hosted deploys (Railway/Render)
- * must set ADMIN_JWT_SECRET to a long random value.
+ * must set FORGE_JWT_SECRET to a long random value.
  */
-function requireAdminJwtSecret(): string {
-  const secret = process.env.ADMIN_JWT_SECRET || "";
+function requireForgeJwtSecret(): string {
+  const secret = process.env.FORGE_JWT_SECRET || "";
   const isPlaceholder =
     !secret ||
     secret.length < 32 ||
@@ -137,12 +163,12 @@ function requireAdminJwtSecret(): string {
   if (process.env.ALLOW_INSECURE_DEFAULTS === "true") {
     // eslint-disable-next-line no-console
     console.warn(
-      "[forgebase] WARNING: running with an insecure default ADMIN_JWT_SECRET. Local development only — never use this on a live site.",
+      "[forgebase] WARNING: running with an insecure default FORGE_JWT_SECRET. Local development only — never use this on a live site.",
     );
     return "change-me-to-a-long-random-secret";
   }
   throw new Error(
-    "ADMIN_JWT_SECRET is missing, a placeholder, or shorter than 32 characters. " +
+    "FORGE_JWT_SECRET is missing, a placeholder, or shorter than 32 characters. " +
       "Set it to a long random value (e.g. `openssl rand -hex 32`) before starting ForgeBase. " +
       "For local development only, set ALLOW_INSECURE_DEFAULTS=true.",
   );

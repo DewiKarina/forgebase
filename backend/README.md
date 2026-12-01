@@ -23,8 +23,9 @@ npm install
 npm run build
 npm start                   # port 3000 (or: npm run dev for tsx watch)
 
-# 4. First admin
-ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD='a-strong-password' npm run seed
+# 4. First account
+# Sign up in the dashboard (or Continue with Google) — there is no
+# privileged account and no seeding step.
 ```
 
 PostgreSQL listens on **localhost only** by default in the Ubuntu
@@ -38,13 +39,12 @@ src/
   index.ts        bootstrap, error shape {error}, dashboard static serving
   env.ts          .env loader + config
   db.ts           pg pool + LISTEN client for realtime
-  auth.ts         admin JWT / refresh tokens / project api keys / user JWT
+  auth.ts         console JWT / refresh tokens / project api keys / user JWT
   realtime.ts     WebSocket /realtime/v1 + broadcast (LISTEN + write-path fallback)
   util.ts         identifier validation, column types, ApiError
-  seed.ts         create first admin (npm run seed)
   migrate.ts      apply the schema migration (npm run migrate)
   routes/
-    admin.ts      /auth/admin/*, /projects
+    console.ts    /auth/*, /projects
     tables.ts     table management + auto REST CRUD
     projectAuth.ts /auth/:ref/signup|login|me
     storage.ts    buckets + upload/download/list/delete
@@ -63,22 +63,22 @@ Base `http://localhost:3000`. Full contract: `../SPEC.md` section 4.
 Errors are always JSON `{error: "<message>"}` (400 validation, 401 auth,
 404 not found, 500 server).
 
-- Admin: `POST /auth/admin/signup|login {email,password}` →
+- Console: `POST /auth/signup|login {email,password}` →
   `{token, refreshToken, user}`; `POST /auth/refresh {refreshToken}` →
-  `{token}`. Admin JWT: 15 min, refresh token: 7 days (rotated, hashed
+  `{token}`. Console JWT: 15 min, refresh token: 7 days (rotated, hashed
   in DB).
-- Projects: `POST /projects` (admin, `{name}`) →
+- Projects: `POST /projects` (console-user, `{name}`) →
   `{id, ref, name, apiKey, anonKey}`; `GET /projects`; `DELETE
   /projects/:ref`. Each project gets Postgres schema `p_<ref>`, api key
   `fbk_…`, anon key `fba_…`, and a per-project JWT secret. Project keys
   are returned only in the create response — save them at creation.
-- Tables: `POST /api/v1/:ref/tables` (admin, `{name, columns:[{name,
+- Tables: `POST /api/v1/:ref/tables` (console-user, `{name, columns:[{name,
   type, nullable}]}`), types `text, integer, real, boolean, timestamp,
   jsonb, uuid`. Every table gets `id uuid PK default gen_random_uuid()`
   + `created_at`; `id` is reserved and cannot be declared as a column.
   Identifiers must match `^[a-z0-9_]+$`. `GET /api/v1/:ref/tables`
   lists them. Drop a whole table: `DELETE
-  /api/v1/:ref/tables/:table/schema` (admin).
+  /api/v1/:ref/tables/:table/schema` (console-user).
 - Auto REST (project api key via the `apikey:` header or `Bearer`, an
   end-user JWT is also accepted): `GET
   /api/v1/:ref/tables/:table?limit=20&offset=0&order=created_at.desc&<col>=eq.<val>`
@@ -88,7 +88,7 @@ Errors are always JSON `{error: "<message>"}` (400 validation, 401 auth,
 - End-user auth: `POST /auth/:ref/signup|login {email,password}` →
   `{user, token}`; `GET /auth/:ref/me` (user JWT) → `{user}`. JWTs are
   signed with the project's own secret.
-- Storage: `POST /storage/v1/:ref/buckets` (admin, `{name, public}`);
+- Storage: `POST /storage/v1/:ref/buckets` (console-user, `{name, public}`);
   `GET` lists buckets. `POST
   /storage/v1/:ref/buckets/:bucket/upload` (api key, multipart field
   `file`) → `{path, url}`; files land on disk at
@@ -97,7 +97,7 @@ Errors are always JSON `{error: "<message>"}` (400 validation, 401 auth,
   open, private = api key or user JWT); `GET .../files` lists;
   `DELETE .../<file>` deletes. File listing requires the project API
   key.
-- Edge functions: `POST /functions/v1/:ref` (admin, `{slug, code}`)
+- Edge functions: `POST /functions/v1/:ref` (console-user, `{slug, code}`)
   deploys (upsert). `POST /functions/v1/:ref/:slug` (api key,
   `{…input}`) runs the code as the body of `async (input, ctx) => { … }`
   in a Node `vm` with a 30 s timeout (`EDGE_FUNCTION_TIMEOUT_MS`,

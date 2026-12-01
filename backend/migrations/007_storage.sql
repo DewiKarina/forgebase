@@ -7,7 +7,7 @@
 -- anyone, private bucket requires a project key or user JWT). A row with
 -- can_read=false denies that role even on a public bucket; a row with
 -- can_read=true opens a private bucket to that role. The service role
--- (project API key / admin JWT) always bypasses policies.
+-- (project API key / console JWT) always bypasses policies.
 -- 3.4 Resumable uploads: sessions + per-chunk records. Chunk bytes live
 -- on disk under <storage>/<ref>/.uploads/<upload_id>/<index>.chunk and
 -- are deleted when the upload completes.

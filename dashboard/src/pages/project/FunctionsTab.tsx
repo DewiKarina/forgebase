@@ -181,7 +181,7 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
       const res = await api<unknown>(`/functions/v1/${ref}/${invokeSlug.trim()}`, {
         method: 'POST',
         apiKey,
-        admin: false,
+        console: false,
         body: input,
       });
       setInvokeResult(res);
@@ -454,8 +454,8 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
         <Card>
           <h2 className="mb-2 text-sm font-semibold text-zinc-100">API reference</h2>
           <CodeBlock
-            code={`# Deploy (admin JWT)
-curl -X POST -H "Authorization: Bearer <ADMIN_JWT>" \\
+            code={`# Deploy (console JWT)
+curl -X POST -H "Authorization: Bearer <CONSOLE_JWT>" \\
   -H "Content-Type: application/json" \\
   -d '{"slug":"hello_world","code":"return {message: \\"Hello, \\" + (input.name || \\"world\\") + \\"!\\"};"}' \\
   ${API_URL}/functions/v1/${ref}
@@ -466,7 +466,7 @@ curl -X POST -H "apikey: <PROJECT_API_KEY>" \\
   -d '{"name":"ForgeBase"}' \\
   ${API_URL}/functions/v1/${ref}/hello_world
 
-# Logs / versions / schedule (admin JWT)
+# Logs / versions / schedule (console JWT)
 curl ${API_URL}/functions/v1/${ref}/hello_world/logs
 curl ${API_URL}/functions/v1/${ref}/hello_world/versions
 curl -X POST ${API_URL}/functions/v1/${ref}/hello_world/versions/1/rollback

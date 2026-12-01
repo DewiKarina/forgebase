@@ -4,7 +4,7 @@ import * as crypto from "crypto";
 import * as uuidLib from "uuid";
 import dayjs from "dayjs";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
+import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
 import { badRequest, notFound, isValidIdent } from "../util";
 import { config } from "../env";
 import { getProjectSecrets } from "./secrets";
@@ -550,12 +550,12 @@ function parsePagination(req: { query?: unknown }): {
 }
 
 export function registerFunctionRoutes(app: FastifyInstance): void {
-  // POST /functions/v1/:ref (admin) {slug, code} — deploy (upsert).
+  // POST /functions/v1/:ref (console) {slug, code} — deploy (upsert).
   // Every deploy appends a version row (5.7); the version number is
   // returned so the dashboard can show the history.
   app.post("/functions/v1/:ref", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.slug)) throw badRequest("invalid slug (only [a-z0-9_])");
     if (typeof body.code !== "string" || !body.code.trim())
@@ -580,7 +580,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       await client.query(
         `INSERT INTO forge.function_versions (project_ref, slug, version, code, created_by)
          VALUES ($1,$2,$3,$4,$5)`,
-        [ref, slug, version, code, admin.email || null],
+        [ref, slug, version, code, user.email || null],
       );
       await client.query("COMMIT");
       return reply.code(201).send({ ...rows[0], version });
@@ -592,7 +592,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     }
   });
 
-  // GET /functions/v1/:ref (admin) — list deployed functions
+  // GET /functions/v1/:ref (console) — list deployed functions
   app.get("/functions/v1/:ref", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -608,7 +608,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // GET /functions/v1/:ref/schedules (admin) — list all schedules + last/next run
+  // GET /functions/v1/:ref/schedules (console) — list all schedules + last/next run
   app.get("/functions/v1/:ref/schedules", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -620,7 +620,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // GET /functions/v1/:ref/:slug/versions (admin) — version history, newest first
+  // GET /functions/v1/:ref/:slug/versions (console) — version history, newest first
   app.get("/functions/v1/:ref/:slug/versions", async (req) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
@@ -633,7 +633,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // GET /functions/v1/:ref/:slug/versions/:version (admin) — one version's code
+  // GET /functions/v1/:ref/:slug/versions/:version (console) — one version's code
   app.get("/functions/v1/:ref/:slug/versions/:version", async (req) => {
     const { ref, slug, version } = req.params as {
       ref: string;
@@ -650,7 +650,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows[0];
   });
 
-  // POST /functions/v1/:ref/:slug/versions/:version/rollback (admin) —
+  // POST /functions/v1/:ref/:slug/versions/:version/rollback (console) —
   // deploy the old code as a NEW version; history is never mutated.
   app.post("/functions/v1/:ref/:slug/versions/:version/rollback", async (req, reply) => {
     const { ref, slug, version } = req.params as {
@@ -658,7 +658,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       slug: string;
       version: string;
     };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT code FROM forge.function_versions WHERE project_ref = $1 AND slug = $2 AND version = $3",
       [ref, slug, Number(version)],
@@ -682,7 +682,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       await client.query(
         `INSERT INTO forge.function_versions (project_ref, slug, version, code, created_by)
          VALUES ($1,$2,$3,$4,$5)`,
-        [ref, slug, newVersion, code, admin.email || null],
+        [ref, slug, newVersion, code, user.email || null],
       );
       await client.query("COMMIT");
       return reply.send({ ...updated.rows[0], version: newVersion, rolled_back_from: Number(version) });
@@ -694,7 +694,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     }
   });
 
-  // GET /functions/v1/:ref/:slug/logs (admin) — stored console output, newest first
+  // GET /functions/v1/:ref/:slug/logs (console) — stored console output, newest first
   app.get("/functions/v1/:ref/:slug/logs", async (req) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
@@ -720,7 +720,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return { data: rows, count: total.rows[0].count, limit, offset };
   });
 
-  // GET /functions/v1/:ref/:slug/runs (admin) — invocation records, newest first
+  // GET /functions/v1/:ref/:slug/runs (console) — invocation records, newest first
   app.get("/functions/v1/:ref/:slug/runs", async (req) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
@@ -738,7 +738,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return { data: rows, count: total.rows[0].count, limit, offset };
   });
 
-  // GET /functions/v1/:ref/:slug/schedule (admin) — one function's schedule
+  // GET /functions/v1/:ref/:slug/schedule (console) — one function's schedule
   app.get("/functions/v1/:ref/:slug/schedule", async (req) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
@@ -751,7 +751,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows[0];
   });
 
-  // POST /functions/v1/:ref/:slug/schedule (admin) {cron, active?} — set/replace schedule
+  // POST /functions/v1/:ref/:slug/schedule (console) {cron, active?} — set/replace schedule
   app.post("/functions/v1/:ref/:slug/schedule", async (req, reply) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
@@ -778,7 +778,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return reply.code(201).send(rows[0]);
   });
 
-  // DELETE /functions/v1/:ref/:slug/schedule (admin) — clear the schedule
+  // DELETE /functions/v1/:ref/:slug/schedule (console) — clear the schedule
   app.delete("/functions/v1/:ref/:slug/schedule", async (req, reply) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);

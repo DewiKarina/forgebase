@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { API_URL, api, getAdminToken, saveProjectKeys, type Project } from '../../lib/api';
+import { API_URL, api, getConsoleToken, saveProjectKeys, type Project } from '../../lib/api';
 import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
 
 // 8.4 Try-it-out: a small catalog of the documented endpoints. Every
 // "Send" below issues a REAL request to the live backend with the real
-// project API key (or admin JWT where the endpoint needs it) and shows
+// project API key (or console JWT where the endpoint needs it) and shows
 // the real HTTP status + response body — nothing is faked.
-type TryAuth = 'apikey' | 'admin' | 'none';
+type TryAuth = 'apikey' | 'console' | 'none';
 interface TryEndpoint {
   id: string;
   label: string;
@@ -19,13 +19,13 @@ interface TryEndpoint {
   needsSlug?: boolean;
 }
 const TRY_ENDPOINTS: TryEndpoint[] = [
-  { id: 'list-tables', label: 'List tables', method: 'GET', path: '/api/v1/{ref}/tables', auth: 'admin' },
+  { id: 'list-tables', label: 'List tables', method: 'GET', path: '/api/v1/{ref}/tables', auth: 'console' },
   { id: 'list-rows', label: 'List rows', method: 'GET', path: '/api/v1/{ref}/tables/{table}?limit=20', auth: 'apikey', needsTable: true },
   { id: 'insert-row', label: 'Insert a row', method: 'POST', path: '/api/v1/{ref}/tables/{table}', auth: 'apikey', needsTable: true, bodyLabel: 'Row (JSON)', bodyPlaceholder: '{"title":"Hello"}' },
   { id: 'signup', label: 'Sign up an end-user', method: 'POST', path: '/auth/{ref}/signup', auth: 'none', bodyLabel: 'Credentials (JSON)', bodyPlaceholder: '{"email":"user@example.com","password":"secret123"}' },
-  { id: 'list-users', label: 'List end-users', method: 'GET', path: '/auth/{ref}/users?limit=20', auth: 'admin' },
+  { id: 'list-users', label: 'List end-users', method: 'GET', path: '/auth/{ref}/users?limit=20', auth: 'console' },
   { id: 'invoke-function', label: 'Invoke an edge function', method: 'POST', path: '/functions/v1/{ref}/{slug}', auth: 'apikey', needsSlug: true, bodyLabel: 'Input (JSON)', bodyPlaceholder: '{}' },
-  { id: 'list-buckets', label: 'List storage buckets', method: 'GET', path: '/storage/v1/{ref}/buckets', auth: 'admin' },
+  { id: 'list-buckets', label: 'List storage buckets', method: 'GET', path: '/storage/v1/{ref}/buckets', auth: 'console' },
 ];
 
 export default function ApiDocsTab({
@@ -77,9 +77,9 @@ export default function ApiDocsTab({
       if (tryEndpoint.auth === 'apikey') {
         if (!apiKey) throw new Error('This endpoint needs the project API key — fetch or paste it above first.');
         headers['apikey'] = apiKey;
-      } else if (tryEndpoint.auth === 'admin') {
-        const token = getAdminToken();
-        if (!token) throw new Error('This endpoint needs your admin session — log in again.');
+      } else if (tryEndpoint.auth === 'console') {
+        const token = getConsoleToken();
+        if (!token) throw new Error('This endpoint needs your console session — log in again.');
         headers['Authorization'] = `Bearer ${token}`;
       }
       const res = await fetch(`${API_URL}${path}`, {
@@ -271,8 +271,8 @@ curl -X POST -H "Content-Type: application/json" \\
         <h2 className="mb-1 text-sm font-semibold text-zinc-100">Try it out</h2>
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
           Send a real request to the live backend with this project's key and see the
-          real status + response. API-key endpoints use the key above; admin endpoints
-          use your admin session.
+          real status + response. API-key endpoints use the key above; console endpoints
+          use your console session.
         </p>
         <div className="space-y-3">
           <div>
@@ -299,7 +299,7 @@ curl -X POST -H "Content-Type: application/json" \\
             {tryEndpoint.method}{' '}
             {tryEndpoint.path.replace('{ref}', project.ref)}
             <span className="ml-2 text-zinc-500">
-              · auth: {tryEndpoint.auth === 'apikey' ? 'project API key' : tryEndpoint.auth === 'admin' ? 'admin JWT' : 'none'}
+              · auth: {tryEndpoint.auth === 'apikey' ? 'project API key' : tryEndpoint.auth === 'console' ? 'console JWT' : 'none'}
             </span>
           </p>
           {tryEndpoint.needsTable && (

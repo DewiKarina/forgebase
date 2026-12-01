@@ -6,7 +6,7 @@
 -- names are listed; the backend and edge functions read values server-side.
 -- table_name is optional: a secret scoped to one table is removed when
 -- that table is dropped.
--- forge.audit_log records admin writes (table/policy/key/secret/user/SQL
+-- forge.audit_log records console writes (table/policy/key/secret/user/SQL
 -- actions). End-user reads are never audited.
 
 CREATE TABLE IF NOT EXISTS forge.project_secrets (
@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_project_secrets_lookup
 
 CREATE TABLE IF NOT EXISTS forge.audit_log (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  admin_email text NOT NULL,
+  console_email text NOT NULL,
   action      text NOT NULL,
   project_ref text,
   details     jsonb NOT NULL DEFAULT '{}'::jsonb,

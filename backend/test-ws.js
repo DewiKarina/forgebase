@@ -24,7 +24,7 @@ ws.on("message", async (raw) => {
   if (msg.type === "subscribed") {
     gotSubscribed = true;
     // Insert a row via REST (needs the api key — read it from the DB via psql? no:
-    // the shell test exports APIKEY; here we fetch it through the admin API is not
+    // the shell test exports APIKEY; here we fetch it through the console API is not
     // possible without the token, so the parent script passes it via env.)
     const apiKey = process.env.FB_APIKEY;
     const res = await fetch(`http://localhost:3000/api/v1/${ref}/tables/todos`, {

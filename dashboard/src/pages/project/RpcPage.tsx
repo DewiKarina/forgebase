@@ -100,7 +100,7 @@ export default function RpcPage({ ref, apiKey }: { ref: string; apiKey: string |
       const res = await api<unknown>(`/api/v1/${ref}/rpc/${callName.trim()}`, {
         method: 'POST',
         apiKey: apiKey ?? undefined,
-        admin: apiKey ? false : true,
+        console: apiKey ? false : true,
         body: { args },
       });
       setCallResult(res);

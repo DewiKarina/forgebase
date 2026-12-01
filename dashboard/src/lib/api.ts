@@ -8,10 +8,9 @@ export const API_URL =
   (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ||
   '';
 
-const ADMIN_TOKEN_KEY = 'forgebase_admin_token';
-const ADMIN_REFRESH_KEY = 'forgebase_admin_refresh';
-const ADMIN_EMAIL_KEY = 'forgebase_admin_email';
-const ADMIN_ROLE_KEY = 'forgebase_admin_role';
+const CONSOLE_TOKEN_KEY = 'forgebase_console_token';
+const CONSOLE_REFRESH_KEY = 'forgebase_console_refresh';
+const CONSOLE_EMAIL_KEY = 'forgebase_console_email';
 const PROJECT_KEYS_KEY = 'forgebase_project_keys'; // { [ref]: { apiKey, anonKey } }
 
 export class ApiError extends Error {
@@ -24,31 +23,25 @@ export class ApiError extends Error {
   }
 }
 
-export function getAdminToken(): string | null {
-  return localStorage.getItem(ADMIN_TOKEN_KEY);
+export function getConsoleToken(): string | null {
+  return localStorage.getItem(CONSOLE_TOKEN_KEY);
 }
-export function getAdminEmail(): string | null {
-  return localStorage.getItem(ADMIN_EMAIL_KEY);
+export function getConsoleEmail(): string | null {
+  return localStorage.getItem(CONSOLE_EMAIL_KEY);
 }
-export function getAdminRole(): string | null {
-  return localStorage.getItem(ADMIN_ROLE_KEY);
-}
-export function setAdminSession(
+export function setConsoleSession(
   token: string,
   refreshToken: string | undefined,
   email: string,
-  role?: string,
 ) {
-  localStorage.setItem(ADMIN_TOKEN_KEY, token);
-  if (refreshToken) localStorage.setItem(ADMIN_REFRESH_KEY, refreshToken);
-  localStorage.setItem(ADMIN_EMAIL_KEY, email);
-  if (role) localStorage.setItem(ADMIN_ROLE_KEY, role);
+  localStorage.setItem(CONSOLE_TOKEN_KEY, token);
+  if (refreshToken) localStorage.setItem(CONSOLE_REFRESH_KEY, refreshToken);
+  localStorage.setItem(CONSOLE_EMAIL_KEY, email);
 }
-export function clearAdminSession() {
-  localStorage.removeItem(ADMIN_TOKEN_KEY);
-  localStorage.removeItem(ADMIN_REFRESH_KEY);
-  localStorage.removeItem(ADMIN_EMAIL_KEY);
-  localStorage.removeItem(ADMIN_ROLE_KEY);
+export function clearConsoleSession() {
+  localStorage.removeItem(CONSOLE_TOKEN_KEY);
+  localStorage.removeItem(CONSOLE_REFRESH_KEY);
+  localStorage.removeItem(CONSOLE_EMAIL_KEY);
 }
 
 export interface StoredProjectKeys {
@@ -109,8 +102,8 @@ async function parseError(res: Response): Promise<ApiError> {
 }
 
 export interface RequestOptions {
-  /** Admin JWT (default: stored admin token) */
-  admin?: boolean;
+  /** Console JWT (default: stored console token) */
+  console?: boolean;
   /** Project API key sent as `apikey` header (SPEC: header OR Bearer) */
   apiKey?: string;
   /** End-user JWT sent as Bearer */
@@ -124,10 +117,40 @@ export interface RequestOptions {
 }
 
 export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  return apiInner<T>(path, opts, false);
+}
+
+/**
+ * Silent session refresh: the console JWT lasts 15 minutes. On a 401,
+ * rotate the stored refresh token (POST /auth/refresh returns a new
+ * token AND a new refresh token) and retry the request once. Without
+ * this the console logged the user out every 15 minutes even though a
+ * valid 7-day refresh token existed.
+ */
+async function refreshConsoleSession(): Promise<boolean> {
+  const refreshToken = localStorage.getItem(CONSOLE_REFRESH_KEY);
+  if (!refreshToken) return false;
+  try {
+    const res = await fetch(`${API_URL}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { token?: string; refreshToken?: string };
+    if (!data.token) return false;
+    setConsoleSession(data.token, data.refreshToken, getConsoleEmail() ?? '');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function apiInner<T>(path: string, opts: RequestOptions = {}, retried: boolean): Promise<T> {
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (!opts.form) headers['Content-Type'] = 'application/json';
-  if (opts.admin !== false) {
-    const token = getAdminToken();
+  if (opts.console !== false) {
+    const token = getConsoleToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
   }
   if (opts.apiKey) headers['apikey'] = opts.apiKey;
@@ -143,6 +166,10 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
   } catch (e) {
     throw new ApiError(0, e instanceof Error ? `Network error: ${e.message} — is the backend running at ${API_URL}?` : 'Network error');
   }
+  // Retry once after a silent refresh (never for auth calls themselves).
+  if (res.status === 401 && !retried && opts.console !== false && !path.startsWith('/auth/')) {
+    if (await refreshConsoleSession()) return apiInner<T>(path, opts, true);
+  }
   if (!res.ok) throw await parseError(res);
   if (res.status === 204) return undefined as T;
   const text = await res.text();
@@ -156,10 +183,10 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
 
 // ---- Types (SPEC section 4) ----
 
-export interface AdminAuthResponse {
+export interface ConsoleAuthResponse {
   token: string;
   refreshToken: string;
-  user: { id?: string; email: string; role?: string };
+  user: { id?: string; email: string };
 }
 
 export interface Project {
@@ -291,7 +318,7 @@ export interface LogDrainDelivery {
   created_at: string;
 }
 
-export interface AdminApiToken {
+export interface ManagementToken {
   id: string;
   name: string;
   token_prefix: string;
@@ -300,7 +327,7 @@ export interface AdminApiToken {
   revoked_at: string | null;
 }
 
-export interface AdminApiTokenCreated extends AdminApiToken {
+export interface ManagementTokenCreated extends ManagementToken {
   token: string;
 }
 
@@ -323,14 +350,14 @@ export interface Organization {
   id: string;
   name: string;
   slug: string;
-  owner_admin_id: string;
+  owner_id: string;
   role: OrgRole;
   project_count: number;
   created_at?: string;
 }
 
 export interface OrgMember {
-  admin_id: string;
+  console_user_id: string;
   email: string;
   role: OrgRole;
   created_at?: string;

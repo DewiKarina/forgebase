@@ -12,10 +12,10 @@ support agreement is signed.
   (React + Vite + Tailwind), including `SPEC.md`.
 - Database: `backend/migrations/001_init.sql` (schema `forge` + helpers).
 - Install docs: `README.md` (one-command-chain install).
-- No seller credentials are shipped. The live-site admin (`admin@forgebase.local`)
-  exists only on the seller's live instance and is **not** part of the sale.
-  The buyer creates their own first admin with `npm run seed`.
-- The buyer must change `ADMIN_JWT_SECRET` and the Postgres password in
+- No seller credentials are shipped. There is no privileged account on
+  the live instance at all — the buyer signs up in the console as a
+  regular user (email+password or Google sign-in).
+- The buyer must change `FORGE_JWT_SECRET` and the Postgres password in
   `.env` before any production use.
 
 ## Domain — 2 options (buyer chooses)
@@ -49,6 +49,6 @@ base from `VITE_API_URL` at build time.
 - [ ] Buyer has the full source (this folder) and confirms `README.md`
       install works on their machine.
 - [ ] Buyer ran `backend/test-e2e.sh` and all 30 checks pass.
-- [ ] Buyer created their own admin and changed all secrets.
+- [ ] Buyer created their own console account and changed all secrets.
 - [ ] Domain option (1 or 2) chosen and DNS updated.
 - [ ] Live instance on the seller's machine shut down.

@@ -36,7 +36,7 @@ export default function ProjectOverview({ project, apiKey, anonKey, onKeysSaved 
             try {
               const res = await api<{ count: number }>(
                 `/api/v1/${project.ref}/tables/${t.name}?limit=0&offset=0`,
-                { apiKey, admin: false },
+                { apiKey, console: false },
               );
               rows = res.count;
             } catch {

@@ -20,7 +20,7 @@ interface FunctionLogRow {
 
 interface AuditLogRow {
   id: string;
-  admin_email: string;
+  console_email: string;
   action: string;
   project_ref: string;
   details: Record<string, unknown>;
@@ -72,7 +72,7 @@ export default function LogsPage({ ref }: { ref: string }) {
         if (fnTrigger) params.set('trigger', fnTrigger);
       } else {
         if (auditAction.trim()) params.set('action', auditAction.trim());
-        if (auditEmail.trim()) params.set('admin_email', auditEmail.trim());
+        if (auditEmail.trim()) params.set('console_email', auditEmail.trim());
       }
       if (type === 'function') {
         const res = await api<LogsResponse<FunctionLogRow>>(`/api/v1/${ref}/logs?${params.toString()}`);
@@ -163,8 +163,8 @@ export default function LogsPage({ ref }: { ref: string }) {
                 <Input id="logs-action" value={auditActionInput} onChange={(e) => setAuditActionInput(e.target.value)} placeholder="e.g. table.create" />
               </div>
               <div>
-                <label className={labelCls} htmlFor="logs-email">Admin email</label>
-                <Input id="logs-email" value={auditEmailInput} onChange={(e) => setAuditEmailInput(e.target.value)} placeholder="admin@example.com" />
+                <label className={labelCls} htmlFor="logs-email">User email</label>
+                <Input id="logs-email" value={auditEmailInput} onChange={(e) => setAuditEmailInput(e.target.value)} placeholder="user@example.com" />
               </div>
             </>
           )}
@@ -175,7 +175,7 @@ export default function LogsPage({ ref }: { ref: string }) {
         <p className="mb-3 text-xs text-zinc-500">
           {type === 'function'
             ? 'Every console.log / console.error line from every edge-function invocation in this project, newest first.'
-            : 'Every audited admin write for this project (table changes, key rotation, settings updates, user deletes), newest first.'}
+            : 'Every audited console write for this project (table changes, key rotation, settings updates, user deletes), newest first.'}
         </p>
         <ErrorBox error={error} />
         {loading ? (
@@ -206,7 +206,7 @@ export default function LogsPage({ ref }: { ref: string }) {
               <li key={a.id} className="rounded-md border border-zinc-800 px-3 py-2 font-mono text-xs">
                 <span className="text-zinc-500">{new Date(a.created_at).toLocaleString()}</span>{' '}
                 <span className="text-zinc-200">{a.action}</span>{' '}
-                <span className="text-zinc-500">· {a.admin_email}</span>
+                <span className="text-zinc-500">· {a.console_email}</span>
                 <span className="block whitespace-pre-wrap break-words text-zinc-400">
                   {JSON.stringify(a.details)}
                 </span>

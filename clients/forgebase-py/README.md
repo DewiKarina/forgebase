@@ -41,16 +41,16 @@ result, error = fb.functions.invoke("hello", {"name": "world"})
 
 (`from_` has a trailing underscore because `from` is a Python keyword.)
 
-## Admin client
+## Console client
 
 ```python
-from forgebase import create_admin_client
+from forgebase import create_console_client
 
-admin = create_admin_client("http://localhost:3000", "my-project-ref", "<ADMIN_JWT>", "fbk_...")
-proj, error = admin.admin.create_project("My App")
-users, error = admin.admin.list_users("my-project-ref")
-result, error = admin.admin.sql("SELECT 1 AS one")
-audit, error = admin.admin.get_audit_log("my-project-ref")
+client = create_console_client("http://localhost:3000", "my-project-ref", "<CONSOLE_JWT>", "fbk_...")
+proj, error = client.console.create_project("My App")
+users, error = client.console.list_users("my-project-ref")
+result, error = client.console.sql("SELECT 1 AS one")
+audit, error = client.console.get_audit_log("my-project-ref")
 ```
 
 ## Auth reference
@@ -86,10 +86,10 @@ need realtime (Postgres changes, broadcast, presence), use
 ## Test
 
 ```bash
-python3 test-client.py            # creates its own admin + project
-python3 test-client.py --base http://localhost:3000 --admin-token <TOKEN>
+python3 test-client.py            # creates its own console user + project
+python3 test-client.py --base http://localhost:3000 --console-token <TOKEN>
 ```
 
 Runs against a live backend and prints `PY CLIENT TEST: ALL PASS` on
 success. It creates a throwaway project, exercises auth, database,
-storage, functions and the admin client, then deletes the project.
+storage, functions and the console user client, then deletes the project.

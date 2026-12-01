@@ -7,7 +7,7 @@ import { Button, Card, ErrorBox, Spinner } from '../components/ui';
 
 interface AuditRow {
   id: string;
-  admin_email: string;
+  console_email: string;
   action: string;
   project_ref: string | null;
   created_at: string;
@@ -146,7 +146,7 @@ export default function Home() {
         </div>
         <ErrorBox error={auditError} />
         {audit.length === 0 ? (
-          <p className="text-sm text-zinc-400">No admin activity recorded yet.</p>
+          <p className="text-sm text-zinc-400">No console activity recorded yet.</p>
         ) : (
           <ul className="divide-y divide-zinc-800">
             {audit.map((a) => (
@@ -156,7 +156,7 @@ export default function Home() {
                   {a.project_ref ? ` · ${a.project_ref}` : ''}
                 </span>
                 <span className="text-xs text-zinc-500">
-                  {a.admin_email} · {new Date(a.created_at).toLocaleString()}
+                  {a.console_email} · {new Date(a.created_at).toLocaleString()}
                 </span>
               </li>
             ))}

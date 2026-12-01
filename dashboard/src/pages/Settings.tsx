@@ -1,33 +1,33 @@
-// Settings — admin account, server health, and environment status.
+// Settings — your account, server health, and environment status.
 
 import { useEffect, useState } from 'react';
-import { api, getAdminEmail, API_URL, type AdminApiToken, type AdminApiTokenCreated, type InstanceInfo } from '../lib/api';
+import { api, getConsoleEmail, API_URL, type ManagementToken, type ManagementTokenCreated, type InstanceInfo } from '../lib/api';
 import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Spinner, labelCls } from '../components/ui';
 
 const GITHUB_REPO = 'https://github.com/sakurabeatmedia-gif/forgebase';
 
 export default function Settings() {
-  const email = getAdminEmail();
+  const email = getConsoleEmail();
   const [health, setHealth] = useState<{ ok: boolean; service: string; version: string } | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [instance, setInstance] = useState<InstanceInfo | null>(null);
   const [googleConfigured, setGoogleConfigured] = useState<boolean | null>(null);
 
   // Management API tokens (6.13): personal access tokens (fbm_…) for
-  // programmatic admin access without a session JWT. A token is shown
+  // programmatic access without a session JWT. A token is shown
   // once at creation and never again.
-  const [tokens, setTokens] = useState<AdminApiToken[]>([]);
+  const [tokens, setTokens] = useState<ManagementToken[]>([]);
   const [tokensLoading, setTokensLoading] = useState(true);
   const [tokensError, setTokensError] = useState<string | null>(null);
   const [tokenName, setTokenName] = useState('');
   const [creatingToken, setCreatingToken] = useState(false);
-  const [newToken, setNewToken] = useState<AdminApiTokenCreated | null>(null);
+  const [newToken, setNewToken] = useState<ManagementTokenCreated | null>(null);
 
   async function loadTokens() {
     setTokensLoading(true);
     setTokensError(null);
     try {
-      setTokens(await api<AdminApiToken[]>('/api/v1/admin-api-tokens'));
+      setTokens(await api<ManagementToken[]>('/api/v1/management-tokens'));
     } catch (err) {
       setTokensError(err instanceof Error ? err.message : 'Failed to load API tokens');
     } finally {
@@ -45,7 +45,7 @@ export default function Settings() {
     setTokensError(null);
     setNewToken(null);
     try {
-      const created = await api<AdminApiTokenCreated>('/api/v1/admin-api-tokens', {
+      const created = await api<ManagementTokenCreated>('/api/v1/management-tokens', {
         method: 'POST',
         body: { name: tokenName.trim() },
       });
@@ -62,7 +62,7 @@ export default function Settings() {
   async function revokeToken(id: string) {
     if (!window.confirm('Revoke this token? It will stop working immediately.')) return;
     try {
-      await api(`/api/v1/admin-api-tokens/${id}`, { method: 'DELETE' });
+      await api(`/api/v1/management-tokens/${id}`, { method: 'DELETE' });
       await loadTokens();
     } catch (err) {
       setTokensError(err instanceof Error ? err.message : 'Failed to revoke token');
@@ -70,17 +70,17 @@ export default function Settings() {
   }
 
   useEffect(() => {
-    api<{ ok: boolean; service: string; version: string }>('/health', { admin: false })
+    api<{ ok: boolean; service: string; version: string }>('/health', { console: false })
       .then(setHealth)
       .catch((err: unknown) => setHealthError(err instanceof Error ? err.message : 'Health check failed'));
     // 6.2 / 6.4: the instance's custom domain and HTTPS enforcement.
     api<InstanceInfo>('/api/v1/instance')
       .then(setInstance)
       .catch(() => setInstance(null));
-    // GET /auth/admin/google/url returns 501 when Google OAuth is not
+    // GET /auth/google/url returns 501 when Google OAuth is not
     // configured on the server. A 200 means it is configured; the URL
     // itself is only used by the login page, never opened here.
-    api<{ url: string }>('/auth/admin/google/url', { admin: false })
+    api<{ url: string }>('/auth/google/url', { console: false })
       .then(() => setGoogleConfigured(true))
       .catch((err: unknown) => {
         const status = (err as { status?: number }).status;
@@ -91,14 +91,14 @@ export default function Settings() {
   return (
     <div className="space-y-6">
       <Card>
-        <h2 className="mb-3 text-sm font-semibold text-zinc-100">Admin account</h2>
+        <h2 className="mb-3 text-sm font-semibold text-zinc-100">Your account</h2>
         <div className="space-y-2 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-zinc-400">Email</span>
             <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-100">{email ?? '—'}</code>
           </div>
           <p className="text-xs leading-relaxed text-zinc-500">
-            Signed in with the admin JWT (15 minute access token, rotating 7 day refresh token).
+            Signed in with the console JWT (15 minute access token, rotating 7 day refresh token).
             Sign out from the sidebar.
           </p>
         </div>
@@ -151,7 +151,7 @@ export default function Settings() {
         <h2 className="mb-3 text-sm font-semibold text-zinc-100">Environment</h2>
         <div className="space-y-2 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-zinc-400">Google OAuth (admin sign-in)</span>
+            <span className="text-zinc-400">Google OAuth (console sign-in)</span>
             {googleConfigured === null ? (
               <span className="text-xs text-zinc-500">Unknown</span>
             ) : googleConfigured ? (
@@ -179,7 +179,7 @@ export default function Settings() {
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
           Personal access tokens (<code className="font-mono">fbm_…</code>) for the Management
           API (<code className="font-mono">/api/v1/management/projects</code>) — programmatic
-          admin access without a session JWT. Send one as{' '}
+          access without a session JWT. Send one as{' '}
           <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>. A token is
           shown once at creation and never again; only its hash is stored.
         </p>
@@ -237,7 +237,7 @@ export default function Settings() {
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
           ForgeBase is an MCP server for AI tools, over Streamable HTTP (JSON-RPC 2.0,
           protocol version 2024-11-05). Connect your MCP client to the endpoint below
-          with your admin JWT or a Management API token from the card above as{' '}
+          with your console JWT or a Management API token from the card above as{' '}
           <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>.
           Tools: <code className="font-mono">list_projects</code>,{' '}
           <code className="font-mono">create_project</code>,{' '}
@@ -264,7 +264,7 @@ export default function Settings() {
               mcpServers: {
                 forgebase: {
                   url: (API_URL || window.location.origin) + (instance?.mcp_endpoint ?? '/mcp'),
-                  headers: { Authorization: 'Bearer <admin JWT or fbm_ token>' },
+                  headers: { Authorization: 'Bearer <console JWT or fbm_ token>' },
                 },
               },
             },

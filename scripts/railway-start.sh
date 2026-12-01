@@ -12,8 +12,7 @@ echo "[railway-start] node $(node -v)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/backend"
 node dist/migrate.js || echo "[railway-start] WARNING: migration failed, continuing to start."
-if [ -n "${ADMIN_EMAIL:-}" ] && [ -n "${ADMIN_PASSWORD:-}" ]; then
-  ADMIN_EMAIL="$ADMIN_EMAIL" ADMIN_PASSWORD="$ADMIN_PASSWORD" npm run seed || true
-fi
+# No seeding: the first console user signs up in the dashboard
+# (or via Google sign-in) — there is no privileged account.
 exec node dist/index.js
 

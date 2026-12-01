@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "http";
 import { startListener } from "./db";
 import { config } from "./env";
-import { getProjectByRef, getProjectByApiKey, type ProjectRole } from "./auth";
+import { getProjectByRef, getProjectByApiKey, getConsoleProjectAccess, type ProjectRole } from "./auth";
 import { checkPolicy } from "./routes/policies";
 import { ApiError } from "./util";
 
@@ -24,7 +24,7 @@ import { ApiError } from "./util";
  * Broadcast (low-latency room messages, Supabase-style):
  *   -> {"type":"join","project","channel","token?","client_id?"} — joins a
  *      room. Channels named "private:*" require a non-anon token (end-user
- *      JWT, project API key, or admin JWT); anyone with a token valid for
+ *      JWT, project API key, or console JWT); anyone with a token valid for
  *      the project may join any other channel.
  *   <- {"type":"joined","project","channel","client_id"}
  *   -> {"type":"broadcast","project","channel","event","payload"} — relayed
@@ -100,7 +100,7 @@ function isValidTable(name: unknown): name is string {
 
 /**
  * Resolve a WebSocket token to a project role, mirroring
- * requireProjectAccess in auth.ts (api key, anon key, admin JWT,
+ * requireProjectAccess in auth.ts (api key, anon key, console JWT,
  * end-user JWT). Returns "anon" when no token is given. Throws ApiError
  * (401) for an invalid token or a token for another project.
  */
@@ -117,8 +117,11 @@ async function verifyProjectToken(
     return { role: byKey.apiKey === token ? "service" : "anon" };
   }
   try {
-    const adminPayload = jwt.verify(token, config.adminJwtSecret) as jwt.JwtPayload;
-    if (adminPayload.role === "admin" && adminPayload.sub) return { role: "service" };
+    const consolePayload = jwt.verify(token, config.forgeJwtSecret) as jwt.JwtPayload;
+    if (consolePayload.sub) {
+      const access = await getConsoleProjectAccess(String(consolePayload.sub), ref);
+      if (access) return { role: "service" };
+    }
   } catch {
     // fall through to end-user JWT
   }
@@ -274,7 +277,7 @@ export function attachRealtime(server: Server): void {
             if ((channel as string).startsWith("private:") && role === "anon") {
               send(ws, {
                 type: "error",
-                error: "channel is private: join requires an authenticated token (end-user JWT, project API key, or admin JWT)",
+                error: "channel is private: join requires an authenticated token (end-user JWT, project API key, or console JWT)",
               });
               return;
             }

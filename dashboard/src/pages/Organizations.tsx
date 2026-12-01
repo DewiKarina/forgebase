@@ -1,11 +1,11 @@
 // Organizations (6.12) + team management (6.11): group projects under
-// an organization, add existing admins as members with a role
+// an organization, add existing users as members with a role
 // (owner / admin / viewer), move projects in and out.
 
 import { useCallback, useEffect, useState } from 'react';
 import {
   api,
-  getAdminEmail,
+  getConsoleEmail,
   type Organization,
   type OrganizationDetail,
   type OrgRole,
@@ -14,7 +14,7 @@ import {
 import { Button, Card, ErrorBox, Input, Select, Spinner, labelCls } from '../components/ui';
 
 export default function Organizations() {
-  const email = getAdminEmail();
+  const email = getConsoleEmail();
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -109,11 +109,11 @@ export default function Organizations() {
     }
   }
 
-  async function changeRole(adminId: string, role: OrgRole) {
+  async function changeRole(memberId: string, role: OrgRole) {
     if (!selectedId) return;
     setDetailError(null);
     try {
-      await api(`/api/v1/organizations/${selectedId}/members/${adminId}`, {
+      await api(`/api/v1/organizations/${selectedId}/members/${memberId}`, {
         method: 'PATCH',
         body: { role },
       });
@@ -123,12 +123,12 @@ export default function Organizations() {
     }
   }
 
-  async function removeMember(adminId: string, memberEmail: string) {
+  async function removeMember(memberId: string, memberEmail: string) {
     if (!selectedId) return;
     if (!window.confirm(`Remove ${memberEmail} from this organization?`)) return;
     setDetailError(null);
     try {
-      await api(`/api/v1/organizations/${selectedId}/members/${adminId}`, { method: 'DELETE' });
+      await api(`/api/v1/organizations/${selectedId}/members/${memberId}`, { method: 'DELETE' });
       await loadDetail(selectedId);
       await loadOrgs();
     } catch (err) {
@@ -190,12 +190,12 @@ export default function Organizations() {
       <Card>
         <h2 className="mb-1 text-sm font-semibold text-zinc-100">Organizations</h2>
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
-          Group projects under an organization and share them with other admins. Roles:{' '}
+          Group projects under an organization and share them with other users. Roles:{' '}
           <strong className="text-zinc-300">owner</strong> (everything, including member
           management), <strong className="text-zinc-300">admin</strong> (full project access,
           no member management), <strong className="text-zinc-300">viewer</strong> (read-only —
           any write is rejected with 403). A project with no organization behaves as before:
-          owned by one admin only.
+          owned by one user only.
         </p>
         <div className="mb-3 flex flex-wrap items-end gap-2">
           <div>
@@ -256,7 +256,7 @@ export default function Organizations() {
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">Members</h3>
               <ul className="mb-4 space-y-2">
                 {detail.members.map((m) => (
-                  <li key={m.admin_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                  <li key={m.console_user_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
                     <span>
                       <span className="text-zinc-100">{m.email}</span>
                       {m.email === email && <span className="ml-2 text-xs text-zinc-500">(you)</span>}
@@ -269,13 +269,13 @@ export default function Organizations() {
                         <>
                           <Select
                             value={m.role}
-                            onChange={(e) => changeRole(m.admin_id, e.target.value as OrgRole)}
+                            onChange={(e) => changeRole(m.console_user_id, e.target.value as OrgRole)}
                             aria-label={`Role for ${m.email}`}
                           >
                             <option value="admin">admin</option>
                             <option value="viewer">viewer</option>
                           </Select>
-                          <Button variant="danger" onClick={() => removeMember(m.admin_id, m.email)}>
+                          <Button variant="danger" onClick={() => removeMember(m.console_user_id, m.email)}>
                             Remove
                           </Button>
                         </>
@@ -289,7 +289,7 @@ export default function Organizations() {
               {myRole === 'owner' && (
                 <div className="mb-4 flex flex-wrap items-end gap-2">
                   <div>
-                    <label className={labelCls} htmlFor="member-email">Add member (existing admin email)</label>
+                    <label className={labelCls} htmlFor="member-email">Add member (existing user email)</label>
                     <Input id="member-email" value={memberEmail} onChange={(e) => setMemberEmail(e.target.value)} placeholder="teammate@example.com" />
                   </div>
                   <div>

@@ -29,7 +29,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON forge.auth_tokens(user_id);
 -- 2.2 / 2.3 / 2.13 Email outbox (dev mode): when no SMTP server is
 -- configured, outgoing mail is queued here instead of failing, so
 -- password recovery and magic links still work in development. The
--- admin can list it via GET /api/v1/:ref/outbox.
+-- a console user can list it via GET /api/v1/:ref/outbox.
 CREATE TABLE IF NOT EXISTS forge.outbox (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_ref text NOT NULL REFERENCES forge.projects(ref) ON DELETE CASCADE,

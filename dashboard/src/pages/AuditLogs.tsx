@@ -1,4 +1,4 @@
-// Audit Logs — global admin activity log, filterable by project, paginated.
+// Audit Logs — global console activity log, filterable by project, paginated.
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, type Project } from '../lib/api';
@@ -6,7 +6,7 @@ import { Button, Card, ErrorBox, Select, Spinner, labelCls } from '../components
 
 interface AuditRow {
   id: string;
-  admin_email: string;
+  console_email: string;
   action: string;
   project_ref: string | null;
   details: Record<string, unknown> | null;
@@ -95,7 +95,7 @@ export default function AuditLogs() {
       ) : rows.length === 0 ? (
         <Card>
           <p className="text-sm text-zinc-400">
-            No audit entries yet. Admin writes (table create/drop, policy changes, key rotation,
+            No audit entries yet. Console writes (table create/drop, policy changes, key rotation,
             secret changes, user deletes, SQL writes) are recorded here.
           </p>
         </Card>
@@ -108,7 +108,7 @@ export default function AuditLogs() {
                   <th className="px-2 py-2 font-medium">Time</th>
                   <th className="px-2 py-2 font-medium">Action</th>
                   <th className="px-2 py-2 font-medium">Project</th>
-                  <th className="px-2 py-2 font-medium">Admin</th>
+                  <th className="px-2 py-2 font-medium">User</th>
                   <th className="px-2 py-2 font-medium">Details</th>
                 </tr>
               </thead>
@@ -120,7 +120,7 @@ export default function AuditLogs() {
                     </td>
                     <td className="px-2 py-2 font-mono text-xs text-zinc-200">{r.action}</td>
                     <td className="px-2 py-2 font-mono text-xs text-zinc-300">{r.project_ref ?? '—'}</td>
-                    <td className="px-2 py-2 text-xs text-zinc-400">{r.admin_email}</td>
+                    <td className="px-2 py-2 text-xs text-zinc-400">{r.console_email}</td>
                     <td className="max-w-xs truncate px-2 py-2 font-mono text-xs text-zinc-500">
                       {r.details ? JSON.stringify(r.details) : '—'}
                     </td>

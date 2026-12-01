@@ -2,10 +2,10 @@
 """Integration test for forgebase-py against a live backend.
 
 Usage:
-    python3 test-client.py [--base http://localhost:3000] [--admin-token TOKEN]
+    python3 test-client.py [--base http://localhost:3000] [--console-token TOKEN]
 
-With no --admin-token, a fresh admin is created via the admin-signup
-endpoint. Requires: backend running + Postgres up. Python 3 stdlib only.
+With no --console-token, a fresh console user is created via the
+signup endpoint. Requires: backend running + Postgres up. Python 3 stdlib only.
 Prints PASS/FAIL per check and "ALL PASS" at the end; exit 0 on success.
 """
 import argparse
@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-from forgebase import create_admin_client, create_client
+from forgebase import create_console_client, create_client
 
 failures = 0
 
@@ -45,23 +45,23 @@ def raw_post(base, path, body, token=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="http://localhost:3000")
-    parser.add_argument("--admin-token", default=None)
+    parser.add_argument("--console-token", default=None)
     args = parser.parse_args()
     base = args.base.rstrip("/")
 
-    admin_token = args.admin_token
-    if not admin_token:
+    console_token = args.console_token
+    if not console_token:
         email = "py-client-test-%d@forgebase.local" % int(time.time() * 1000)
         status, signup = raw_post(
-            base, "/auth/admin/signup",
+            base, "/auth/signup",
             {"email": email, "password": "PyClientTest123"})
-        check("admin signup", status == 200 and bool(signup.get("token")), status)
-        admin_token = signup.get("token")
+        check("console signup", status == 200 and bool(signup.get("token")), status)
+        console_token = signup.get("token")
 
-    # 1. Admin client: create a project.
-    admin = create_admin_client(base, "unused", admin_token)
-    proj, err = admin.admin.create_project("Python Client Test")
-    check("admin create_project", err is None and bool(proj and proj.get("apiKey")),
+    # 1. Console client: create a project.
+    console_client = create_console_client(base, "unused", console_token)
+    proj, err = console_client.console.create_project("Python Client Test")
+    check("console create_project", err is None and bool(proj and proj.get("apiKey")),
           err["message"] if err else "")
     ref = proj["ref"]
     api_key = proj["apiKey"]
@@ -80,16 +80,16 @@ def main():
     check("auth.sign_in after sign_out", err is None and bool(sess and sess.get("token")),
           err["message"] if err else "")
 
-    # 3. Database: create table via the admin REST API, then CRUD via the client.
+    # 3. Database: create table via the console REST API, then CRUD via the client.
     status, _ = raw_post(
         base, "/api/v1/%s/tables" % ref,
         {"name": "todos", "columns": [
             {"name": "title", "type": "text", "nullable": False},
             {"name": "done", "type": "boolean", "nullable": True}]},
-        token=admin_token)
+        token=console_token)
     check("create table via API", status in (200, 201), status)
-    sql_rows, err = admin.admin.sql("SELECT 1 AS one", project_ref=ref)
-    check("admin sql SELECT", err is None and sql_rows["rows"][0]["one"] == 1,
+    sql_rows, err = console_client.console.sql("SELECT 1 AS one", project_ref=ref)
+    check("console sql SELECT", err is None and sql_rows["rows"][0]["one"] == 1,
           err["message"] if err else "")
     inserted, err = fb.from_("todos").insert({"title": "Buy milk", "done": False})
     check("db insert", err is None and bool(inserted and inserted.get("id")),
@@ -110,8 +110,8 @@ def main():
           "count=%s" % (empty or {}).get("count"))
 
     # 4. Storage: create bucket, upload, download, list, remove.
-    admin_fb = create_admin_client(base, ref, admin_token, api_key)
-    _, err = admin_fb.storage.create_bucket("docs", True)
+    console_fb = create_console_client(base, ref, console_token, api_key)
+    _, err = console_fb.storage.create_bucket("docs", True)
     check("storage create_bucket", err is None, err["message"] if err else "")
     _, err = fb.storage.from_("docs").upload("hello.txt", "hello forgebase")
     check("storage upload", err is None, err["message"] if err else "")
@@ -124,11 +124,11 @@ def main():
     _, err = fb.storage.from_("docs").remove("hello.txt")
     check("storage remove", err is None, err["message"] if err else "")
 
-    # 5. Edge function: deploy via admin REST, invoke via the client.
+    # 5. Edge function: deploy via console REST, invoke via the client.
     status, _ = raw_post(
         base, "/functions/v1/%s" % ref,
         {"slug": "hello", "code": 'return { hello: "world", got: input };'},
-        token=admin_token)
+        token=console_token)
     check("deploy function", status in (200, 201), status)
     fn_res, err = fb.functions.invoke("hello", {"name": "py-client"})
     check("functions.invoke", err is None and fn_res and fn_res.get("hello") == "world",
@@ -139,17 +139,17 @@ def main():
     check("auth.sign_in wrong password returns error", err is not None,
           err["message"] if err else "no error returned")
 
-    # 7. Admin: list users + audit log.
-    users, err = admin.admin.list_users(ref)
-    check("admin list_users", err is None and users and users.get("count") == 1,
+    # 7. Console: list users + audit log.
+    users, err = console_client.console.list_users(ref)
+    check("console list_users", err is None and users and users.get("count") == 1,
           err["message"] if err else "")
-    audit, err = admin.admin.get_audit_log(ref)
-    check("admin get_audit_log", err is None and isinstance((audit or {}).get("data"), list),
+    audit, err = console_client.console.get_audit_log(ref)
+    check("console get_audit_log", err is None and isinstance((audit or {}).get("data"), list),
           err["message"] if err else "")
 
     # 8. Cleanup: delete the project, then the client must fail honestly.
-    _, err = admin.admin.delete_project(ref)
-    check("admin delete_project", err is None, err["message"] if err else "")
+    _, err = console_client.console.delete_project(ref)
+    check("console delete_project", err is None, err["message"] if err else "")
     _, err = fb.from_("todos").select().execute()
     check("client fails honestly after project delete", err is not None,
           err["message"] if err else "unexpected success")

@@ -5,7 +5,7 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject } from "../auth";
+import { requireConsoleUser, requireConsoleProject } from "../auth";
 import {
   badRequest,
   notFound,
@@ -31,7 +31,7 @@ const BACKUPS_ROOT = path.resolve(__dirname, "..", "..", "..", "backups");
 const REF_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 /** Classify a request URL into {project ref, route group}, or null when
- * the request is not project-scoped (health, admin login, /projects…). */
+ * the request is not project-scoped (health, console login, /projects…). */
 export function classifyUsageRequest(
   url: string,
 ): { ref: string; group: string } | null {
@@ -60,7 +60,7 @@ export function classifyUsageRequest(
   } else if (parts[0] === "graphql" && parts[1] === "v1" && parts[2]) {
     ref = parts[2];
     group = "graphql";
-  } else if (parts[0] === "auth" && parts[1] && parts[1] !== "admin") {
+  } else if (parts[0] === "auth" && parts[1] && !["login", "signup", "refresh", "google", "github"].includes(parts[1])) {
     ref = parts[1];
     group = "auth";
   } else if (parts[0] === "s3" && parts[1] === "v1" && parts[2]) {
@@ -131,13 +131,12 @@ function storageDiskBytes(ref: string): number {
 
 export interface ManagementIdentity {
   tokenId: string;
-  adminId: string;
+  consoleUserId: string;
   email: string;
-  role: "owner" | "user";
 }
 
 /** Bearer auth for the Management API: only a `fbm_…` personal access
- * token is accepted — never an admin session JWT, never a project key. */
+ * token is accepted — never a console session JWT, never a project key. */
 export async function requireManagementToken(
   req: FastifyRequest,
 ): Promise<ManagementIdentity> {
@@ -146,9 +145,9 @@ export async function requireManagementToken(
   if (!m || !m[1].startsWith("fbm_")) throw unauthorized("missing management token");
   const tokenHash = crypto.createHash("sha256").update(m[1]).digest("hex");
   const { rows } = await pool.query(
-    `SELECT t.id, t.admin_id, t.revoked_at, a.email, a.role
-       FROM forge.admin_api_tokens t
-       JOIN forge.admins a ON a.id = t.admin_id
+    `SELECT t.id, t.console_user_id, t.revoked_at, u.email
+       FROM forge.management_tokens t
+       JOIN forge.console_users u ON u.id = t.console_user_id
       WHERE t.token_hash = $1`,
     [tokenHash],
   );
@@ -156,30 +155,23 @@ export async function requireManagementToken(
   if (rows[0].revoked_at) throw unauthorized("management token revoked");
   // Record last use (best-effort, awaited so the timestamp is real).
   await pool
-    .query("UPDATE forge.admin_api_tokens SET last_used_at = now() WHERE id = $1", [rows[0].id])
+    .query("UPDATE forge.management_tokens SET last_used_at = now() WHERE id = $1", [rows[0].id])
     .catch(() => undefined);
   return {
     tokenId: rows[0].id,
-    adminId: rows[0].admin_id,
+    consoleUserId: rows[0].console_user_id,
     email: rows[0].email,
-    role: rows[0].role === "owner" ? "owner" : "user",
   };
 }
 
 async function assertProjectOwnedBy(
   ref: string,
-  adminId: string,
-  isOwner = false,
+  consoleUserId: string,
 ): Promise<void> {
-  // The instance owner may manage any project through the Management API.
-  if (isOwner) {
-    const { rows } = await pool.query("SELECT 1 FROM forge.projects WHERE ref = $1", [ref]);
-    if (rows.length === 0) throw notFound("project not found");
-    return;
-  }
+  // The Management API only manages projects the token owner owns.
   const { rows } = await pool.query(
-    "SELECT 1 FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2",
-    [ref, adminId],
+    "SELECT 1 FROM forge.projects WHERE ref = $1 AND owner_id = $2",
+    [ref, consoleUserId],
   );
   if (rows.length === 0) throw notFound("project not found");
 }
@@ -224,15 +216,15 @@ async function buildRegistrySql(ref: string): Promise<string> {
     "BEGIN;",
   ];
   const proj = await pool.query(
-    `SELECT id, ref, name, api_key, anon_key, jwt_secret, owner_admin_id, created_at
+    `SELECT id, ref, name, api_key, anon_key, jwt_secret, owner_id, created_at
        FROM forge.projects WHERE ref = $1`,
     [ref],
   );
   if (proj.rows.length > 0) {
     const p = proj.rows[0];
     lines.push(
-      `INSERT INTO forge.projects (id, ref, name, api_key, anon_key, jwt_secret, owner_admin_id, created_at) VALUES ` +
-        `(${sqlLit(p.id)}, ${sqlLit(p.ref)}, ${sqlLit(p.name)}, ${sqlLit(p.api_key)}, ${sqlLit(p.anon_key)}, ${sqlLit(p.jwt_secret)}, ${sqlLit(p.owner_admin_id)}, ${sqlLit(p.created_at)}) ` +
+      `INSERT INTO forge.projects (id, ref, name, api_key, anon_key, jwt_secret, owner_id, created_at) VALUES ` +
+        `(${sqlLit(p.id)}, ${sqlLit(p.ref)}, ${sqlLit(p.name)}, ${sqlLit(p.api_key)}, ${sqlLit(p.anon_key)}, ${sqlLit(p.jwt_secret)}, ${sqlLit(p.owner_id)}, ${sqlLit(p.created_at)}) ` +
         `ON CONFLICT (ref) DO UPDATE SET name = EXCLUDED.name, api_key = EXCLUDED.api_key, anon_key = EXCLUDED.anon_key, jwt_secret = EXCLUDED.jwt_secret;`,
     );
   }
@@ -345,7 +337,7 @@ async function runPg(args: string[], inputFile: string): Promise<void> {
 
 export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   // ---- 6.10 Usage -------------------------------------------------------
-  // GET /api/v1/:ref/usage (admin) ?days=30 — real counts from live data.
+  // GET /api/v1/:ref/usage (user) ?days=30 — real counts from live data.
   app.get("/api/v1/:ref/usage", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -432,7 +424,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   });
 
   // ---- 6.15 Advisors ----------------------------------------------------
-  // GET /api/v1/:ref/advisors (admin) — checks computed live from real data.
+  // GET /api/v1/:ref/advisors (user) — checks computed live from real data.
   app.get("/api/v1/:ref/advisors", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -583,7 +575,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     };
   }
 
-  // GET /api/v1/:ref/log-drains (admin) — secret values are never returned.
+  // GET /api/v1/:ref/log-drains (user) — secret values are never returned.
   app.get("/api/v1/:ref/log-drains", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -595,10 +587,10 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     return rows.map(drainPublic);
   });
 
-  // POST /api/v1/:ref/log-drains (admin)
+  // POST /api/v1/:ref/log-drains (user)
   app.post("/api/v1/:ref/log-drains", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const v = validateDrainBody(body);
     const { rows } = await pool.query(
@@ -607,11 +599,11 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
        RETURNING id, project_ref, url, secret_header_name, secret_header_value, active, created_at`,
       [ref, v.url, v.secret_header_name, v.secret_header_value],
     );
-    await logAudit(admin.email, "log_drain.create", ref, { url: v.url });
+    await logAudit(user.email, "log_drain.create", ref, { url: v.url });
     return reply.code(201).send(drainPublic(rows[0]));
   });
 
-  // POST /api/v1/:ref/log-drains/:id/test (admin) — real POST to the drain.
+  // POST /api/v1/:ref/log-drains/:id/test (user) — real POST to the drain.
   app.post("/api/v1/:ref/log-drains/:id/test", async (req) => {
     const { ref, id } = req.params as { ref: string; id: string };
     await requireConsoleProject(req, ref);
@@ -632,7 +624,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  // GET /api/v1/:ref/log-drains/:id/deliveries (admin)
+  // GET /api/v1/:ref/log-drains/:id/deliveries (user)
   app.get("/api/v1/:ref/log-drains/:id/deliveries", async (req) => {
     const { ref, id } = req.params as { ref: string; id: string };
     await requireConsoleProject(req, ref);
@@ -647,61 +639,61 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // DELETE /api/v1/:ref/log-drains/:id (admin)
+  // DELETE /api/v1/:ref/log-drains/:id (user)
   app.delete("/api/v1/:ref/log-drains/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.log_drains WHERE id = $1 AND project_ref = $2 RETURNING id, url",
       [id, ref],
     );
     if (rows.length === 0) throw notFound("log drain not found");
-    await logAudit(admin.email, "log_drain.delete", ref, { url: rows[0].url });
+    await logAudit(user.email, "log_drain.delete", ref, { url: rows[0].url });
     return reply.code(204).send();
   });
 
-  // ---- 6.13 Admin personal access tokens -------------------------------
-  // POST /api/v1/admin-api-tokens (admin JWT) — the token is returned
+  // ---- 6.13 Management personal access tokens --------------------------
+  // POST /api/v1/management-tokens (console JWT) — the token is returned
   // ONCE here and never again; only its SHA-256 hash is stored.
-  app.post("/api/v1/admin-api-tokens", async (req, reply) => {
-    const admin = requireAdmin(req);
+  app.post("/api/v1/management-tokens", async (req, reply) => {
+    const user = requireConsoleUser(req);
     const body = (req.body || {}) as Record<string, unknown>;
     if (typeof body.name !== "string" || !body.name.trim())
       throw badRequest("name required");
     const token = "fbm_" + crypto.randomBytes(36).toString("hex");
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const { rows } = await pool.query(
-      `INSERT INTO forge.admin_api_tokens (admin_id, name, token_hash, token_prefix)
+      `INSERT INTO forge.management_tokens (console_user_id, name, token_hash, token_prefix)
        VALUES ($1,$2,$3,$4)
        RETURNING id, name, token_prefix, created_at, last_used_at, revoked_at`,
-      [admin.id, body.name.trim(), tokenHash, token.slice(0, 12)],
+      [user.id, body.name.trim(), tokenHash, token.slice(0, 12)],
     );
-    await logAudit(admin.email, "admin_api_token.create", null, { name: body.name.trim() });
+    await logAudit(user.email, "management_token.create", null, { name: body.name.trim() });
     return reply.code(201).send({ ...rows[0], token });
   });
 
-  // GET /api/v1/admin-api-tokens (admin JWT) — hashes are never returned.
-  app.get("/api/v1/admin-api-tokens", async (req) => {
-    const admin = requireAdmin(req);
+  // GET /api/v1/management-tokens (console JWT) — hashes are never returned.
+  app.get("/api/v1/management-tokens", async (req) => {
+    const user = requireConsoleUser(req);
     const { rows } = await pool.query(
       `SELECT id, name, token_prefix, created_at, last_used_at, revoked_at
-         FROM forge.admin_api_tokens WHERE admin_id = $1 ORDER BY created_at DESC`,
-      [admin.id],
+         FROM forge.management_tokens WHERE console_user_id = $1 ORDER BY created_at DESC`,
+      [user.id],
     );
     return rows;
   });
 
-  // DELETE /api/v1/admin-api-tokens/:id (admin JWT) — revoke.
-  app.delete("/api/v1/admin-api-tokens/:id", async (req, reply) => {
-    const admin = requireAdmin(req);
+  // DELETE /api/v1/management-tokens/:id (console JWT) — revoke.
+  app.delete("/api/v1/management-tokens/:id", async (req, reply) => {
+    const user = requireConsoleUser(req);
     const { id } = req.params as { id: string };
     const { rows } = await pool.query(
-      `UPDATE forge.admin_api_tokens SET revoked_at = now()
-        WHERE id = $1 AND admin_id = $2 AND revoked_at IS NULL RETURNING id`,
-      [id, admin.id],
+      `UPDATE forge.management_tokens SET revoked_at = now()
+        WHERE id = $1 AND console_user_id = $2 AND revoked_at IS NULL RETURNING id`,
+      [id, user.id],
     );
     if (rows.length === 0) throw notFound("token not found or already revoked");
-    await logAudit(admin.email, "admin_api_token.revoke", null, {});
+    await logAudit(user.email, "management_token.revoke", null, {});
     return reply.code(204).send();
   });
 
@@ -710,8 +702,8 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     const mgmt = await requireManagementToken(req);
     const { rows } = await pool.query(
       `SELECT id, ref, name, created_at FROM forge.projects
-        WHERE owner_admin_id = $1 ORDER BY created_at DESC`,
-      [mgmt.adminId],
+        WHERE owner_id = $1 ORDER BY created_at DESC`,
+      [mgmt.consoleUserId],
     );
     return rows;
   });
@@ -738,9 +730,9 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     try {
       await client.query("BEGIN");
       const { rows } = await client.query(
-        `INSERT INTO forge.projects (ref, name, api_key, anon_key, jwt_secret, owner_admin_id)
+        `INSERT INTO forge.projects (ref, name, api_key, anon_key, jwt_secret, owner_id)
          VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, ref, name, created_at`,
-        [ref, body.name.trim(), apiKey, anonKey, jwtSecret, mgmt.adminId],
+        [ref, body.name.trim(), apiKey, anonKey, jwtSecret, mgmt.consoleUserId],
       );
       await client.query("SELECT forge.create_project_schema($1)", [ref]);
       await client.query("COMMIT");
@@ -765,7 +757,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   app.get("/api/v1/management/projects/:ref", async (req) => {
     const mgmt = await requireManagementToken(req);
     const { ref } = req.params as { ref: string };
-    await assertProjectOwnedBy(ref, mgmt.adminId, mgmt.role === "owner");
+    await assertProjectOwnedBy(ref, mgmt.consoleUserId, );
     const { rows } = await pool.query(
       "SELECT id, ref, name, created_at FROM forge.projects WHERE ref = $1",
       [ref],
@@ -776,7 +768,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   app.get("/api/v1/management/projects/:ref/keys", async (req) => {
     const mgmt = await requireManagementToken(req);
     const { ref } = req.params as { ref: string };
-    await assertProjectOwnedBy(ref, mgmt.adminId, mgmt.role === "owner");
+    await assertProjectOwnedBy(ref, mgmt.consoleUserId, );
     const { rows } = await pool.query(
       "SELECT api_key, anon_key FROM forge.projects WHERE ref = $1",
       [ref],
@@ -791,8 +783,8 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     try {
       await client.query("BEGIN");
       const { rows } = await client.query(
-        "DELETE FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2 RETURNING ref",
-        [ref, mgmt.adminId],
+        "DELETE FROM forge.projects WHERE ref = $1 AND owner_id = $2 RETURNING ref",
+        [ref, mgmt.consoleUserId],
       );
       if (rows.length === 0) {
         await client.query("ROLLBACK");
@@ -817,11 +809,11 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   });
 
   // ---- 6.1 / 1.16 Per-project backups + restore -------------------------
-  // POST /api/v1/:ref/backups (admin) — pg_dump of the project schema +
+  // POST /api/v1/:ref/backups (user) — pg_dump of the project schema +
   // registry SQL + storage tar, under backups/<ref>/<id>/.
   app.post("/api/v1/:ref/backups", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const id = crypto.randomUUID();
     const dir = path.join(BACKUPS_ROOT, ref, id);
     fs.mkdirSync(dir, { recursive: true });
@@ -867,11 +859,11 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
        RETURNING id, project_ref, size_bytes, db_bytes, storage_bytes, file_count, table_count, created_at`,
       [id, ref, dbBytes + storageBytes, dbBytes, storageBytes, filesRes.rows[0].files, tablesRes.rows[0].c],
     );
-    await logAudit(admin.email, "backup.create", ref, { backup_id: id });
+    await logAudit(user.email, "backup.create", ref, { backup_id: id });
     return reply.code(201).send(rows[0]);
   });
 
-  // GET /api/v1/:ref/backups (admin)
+  // GET /api/v1/:ref/backups (user)
   app.get("/api/v1/:ref/backups", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -883,7 +875,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // GET /api/v1/:ref/backups/:id/download (admin) ?file=db|storage
+  // GET /api/v1/:ref/backups/:id/download (user) ?file=db|storage
   app.get("/api/v1/:ref/backups/:id/download", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
     await requireConsoleProject(req, ref);
@@ -904,12 +896,12 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     return reply.send(fs.createReadStream(file));
   });
 
-  // POST /api/v1/:ref/backups/:id/restore (admin) — drop the project
+  // POST /api/v1/:ref/backups/:id/restore (user) — drop the project
   // schema and recreate it from db.sql + registry.sql, then restore
   // the storage files from storage.tar.gz.
   app.post("/api/v1/:ref/backups/:id/restore", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT id FROM forge.backups WHERE id = $1 AND project_ref = $2",
       [id, ref],
@@ -933,14 +925,14 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
       }
       await runPg(["tar", "--no-same-owner", "-xzf", storageFile, "-C", config.storageDir], storageFile);
     }
-    await logAudit(admin.email, "backup.restore", ref, { backup_id: id });
+    await logAudit(user.email, "backup.restore", ref, { backup_id: id });
     return reply.send({ ok: true, id, project_ref: ref, restored_at: new Date().toISOString() });
   });
 
-  // DELETE /api/v1/:ref/backups/:id (admin)
+  // DELETE /api/v1/:ref/backups/:id (user)
   app.delete("/api/v1/:ref/backups/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.backups WHERE id = $1 AND project_ref = $2 RETURNING id",
       [id, ref],
@@ -951,7 +943,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
     } catch {
       /* ignore */
     }
-    await logAudit(admin.email, "backup.delete", ref, { backup_id: id });
+    await logAudit(user.email, "backup.delete", ref, { backup_id: id });
     return reply.code(204).send();
   });
 }

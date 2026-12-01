@@ -198,14 +198,17 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
       return d.toISOString();
     }
     case "jsonb": {
-      // A bare string is not valid JSON input for a jsonb column: the
-      // Postgres driver would send it unquoted and Postgres rejects it
-      // with a server error. Fail fast with a clear 400 instead of a 500.
-      // A string that itself parses as JSON (e.g. '"TEST SITE"') is
-      // accepted and stored as that JSON value.
+      // Values are always serialised to JSON text before they reach
+      // node-postgres: a JS object/array sent as a parameter would be
+      // serialised by the driver as a Postgres array literal (and a bare
+      // string sent unquoted), which Postgres rejects for jsonb. Sending
+      // JSON text lets Postgres cast it to jsonb on assignment.
       if (typeof value === "string") {
         try {
-          return JSON.parse(value);
+          // A string must itself be valid JSON. A JSON-encoded string
+          // scalar (e.g. '"TEST SITE"') is accepted and stored as that
+          // JSON string — re-stringified, so the driver sends it quoted.
+          return JSON.stringify(JSON.parse(value));
         } catch {
           throw badRequest(
             `column ${col.name} must be valid JSON — a plain string is not valid JSON; ` +
@@ -213,7 +216,7 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
           );
         }
       }
-      return value; // object, array, number, boolean, null
+      return JSON.stringify(value); // object, array, number, boolean
     }
     case "uuid":
       if (
@@ -262,3 +265,54 @@ export const OP_SQL: Record<string, string> = {
   lte: "<=",
   like: "LIKE",
 };
+
+/** UUID format (also used for the implicit `id` column in filters). */
+export const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Validate a REST filter value (`?col=eq.<val>`) against the column type
+ * BEFORE it reaches Postgres. Without this, an invalid literal (e.g.
+ * `id=eq.not-a-uuid` or an empty `id=eq.`) makes Postgres throw a
+ * 22P02 error that surfaced as a 500; it is a client error (400).
+ * `like` values are patterns, so only the non-pattern ops are checked
+ * strictly for uuid/integer/real/boolean/timestamp.
+ */
+export function validateFilterValue(col: ColumnDef, op: string, value: string): void {
+  // An empty value is a valid filter for text columns (match empty
+  // string) but never valid for the typed columns below — each case
+  // rejects it.
+  switch (col.type) {
+    case "uuid":
+      if (!UUID_RE.test(value))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a uuid`);
+      break;
+    case "integer":
+      if (!/^-?\d+$/.test(value))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not an integer`);
+      break;
+    case "real":
+      if (value.trim() === "" || Number.isNaN(Number(value)))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a number`);
+      break;
+    case "boolean":
+      if (value !== "true" && value !== "false")
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a boolean`);
+      break;
+    case "timestamp":
+      if (Number.isNaN(new Date(value).getTime()))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a timestamp`);
+      break;
+    case "jsonb":
+      if (op !== "like") {
+        try {
+          JSON.parse(value);
+        } catch {
+          throw badRequest(`invalid filter value for ${col.name}: not valid JSON`);
+        }
+      }
+      break;
+    default:
+      break;
+  }
+}

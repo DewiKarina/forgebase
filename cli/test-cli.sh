@@ -34,13 +34,13 @@ EMAIL="cli-test-$(date +%s)@forgebase.local"
 # before this (its step 43 burns the 100/min auth budget) — wait it out
 # the same way test-e2e.sh step 0b does, or login gets a 429.
 for ATTEMPT in 1 2 3; do
-  PROBE=$(curl -s -X POST "$BASE/auth/admin/login" -H 'Content-Type: application/json' -d '{"email":"probe@forgebase.local","password":"wrongpass"}')
+  PROBE=$(curl -s -X POST "$BASE/auth/login" -H 'Content-Type: application/json' -d '{"email":"probe@forgebase.local","password":"wrongpass"}')
   if ! echo "$PROBE" | grep -q "rate limit"; then break; fi
   echo "auth window still hot (attempt $ATTEMPT/3), waiting 61s"
   sleep 61
 done
-# Admin signup via raw HTTP (one-time setup, not a CLI command).
-curl -s -X POST "$BASE/auth/admin/signup" -H 'Content-Type: application/json' \
+# Console signup via raw HTTP (one-time setup, not a CLI command).
+curl -s -X POST "$BASE/auth/signup" -H 'Content-Type: application/json' \
   -d "{\"email\":\"$EMAIL\",\"password\":\"CliTest123\"}" > /dev/null
 
 check "login" $CLI login --url "$BASE" --email "$EMAIL" --password CliTest123

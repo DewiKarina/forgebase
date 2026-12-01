@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-__all__ = ["create_client", "create_admin_client", "ForgeBaseClient"]
+__all__ = ["create_client", "create_console_client", "ForgeBaseClient"]
 
 _FILTER_OPS = ("eq", "neq", "gt", "gte", "lt", "lte", "like")
 
@@ -51,11 +51,11 @@ def _read_jwt_claim(token, claim):
 
 
 class _State:
-    def __init__(self, base_url, ref, api_key=None, admin_token=None):
+    def __init__(self, base_url, ref, api_key=None, console_token=None):
         self.base_url = base_url.rstrip("/")
         self.ref = ref
         self.api_key = api_key
-        self.admin_token = admin_token
+        self.console_token = console_token
         self.user_token = None
         self.on_auth_state_change = None
 
@@ -73,8 +73,8 @@ def _request(state, path, method="GET", body=None, token="apikey", raw_bytes=Fal
             headers["Content-Type"] = "application/json"
     if token == "user" and state.user_token:
         headers["Authorization"] = "Bearer " + state.user_token
-    elif token == "admin" and state.admin_token:
-        headers["Authorization"] = "Bearer " + state.admin_token
+    elif token == "console" and state.console_token:
+        headers["Authorization"] = "Bearer " + state.console_token
     elif token == "apikey" and state.api_key:
         headers["apikey"] = state.api_key
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -404,13 +404,13 @@ class StorageClient:
         return StorageBucket(self._state, bucket)
 
     def create_bucket(self, name, public=False):
-        """Create a bucket (admin JWT required)."""
+        """Create a bucket (console JWT required)."""
         return _request(
             self._state,
             "/storage/v1/%s/buckets" % self._state.ref,
             method="POST",
             body={"name": name, "public": public},
-            token="admin",
+            token="console",
         )
 
 
@@ -427,52 +427,52 @@ class FunctionsClient:
         )
 
 
-class AdminClient:
-    """Admin operations — require an admin JWT (see create_admin_client)."""
+class ConsoleClient:
+    """Console operations — require an console JWT (see create_console_client)."""
 
     def __init__(self, state):
         self._state = state
 
     def list_projects(self):
-        return _request(self._state, "/projects", token="admin")
+        return _request(self._state, "/projects", token="console")
 
     def create_project(self, name):
         return _request(
             self._state, "/projects", method="POST",
-            body={"name": name}, token="admin",
+            body={"name": name}, token="console",
         )
 
     def delete_project(self, ref):
         return _request(
-            self._state, "/projects/%s" % ref, method="DELETE", token="admin"
+            self._state, "/projects/%s" % ref, method="DELETE", token="console"
         )
 
     def sql(self, sql, allow_write=False, project_ref=None):
-        """Run SQL as admin (read-only unless allow_write is set)."""
+        """Run SQL as a console user (read-only unless allow_write is set)."""
         body = {"sql": sql, "allowWrite": allow_write}
         if project_ref is not None:
             body["projectRef"] = project_ref
         return _request(
-            self._state, "/api/v1/sql", method="POST", body=body, token="admin"
+            self._state, "/api/v1/sql", method="POST", body=body, token="console"
         )
 
     def list_users(self, project_ref):
         return _request(
-            self._state, "/auth/%s/users" % project_ref, token="admin"
+            self._state, "/auth/%s/users" % project_ref, token="console"
         )
 
     def get_audit_log(self, project_ref=None):
         q = ("?project_ref=%s" % urllib.parse.quote(project_ref, safe="")) if project_ref else ""
-        return _request(self._state, "/api/v1/audit" + q, token="admin")
+        return _request(self._state, "/api/v1/audit" + q, token="console")
 
 
 class ForgeBaseClient:
-    def __init__(self, base_url, ref, api_key=None, admin_token=None):
-        self._state = _State(base_url, ref, api_key, admin_token)
+    def __init__(self, base_url, ref, api_key=None, console_token=None):
+        self._state = _State(base_url, ref, api_key, console_token)
         self.auth = AuthClient(self._state)
         self.storage = StorageClient(self._state)
         self.functions = FunctionsClient(self._state)
-        self.admin = AdminClient(self._state)
+        self.console = ConsoleClient(self._state)
 
     @property
     def session(self):
@@ -485,9 +485,9 @@ class ForgeBaseClient:
         """Query builder for a table. (``from`` is a Python keyword.)"""
         return QueryBuilder(self._state, table)
 
-    def set_admin_token(self, token):
-        """Set (or clear) the admin JWT used by ``client.admin``."""
-        self._state.admin_token = token
+    def set_console_token(self, token):
+        """Set (or clear) the console JWT used by ``client.console``."""
+        self._state.console_token = token
 
 
 def create_client(base_url, ref, api_key=None):
@@ -495,6 +495,6 @@ def create_client(base_url, ref, api_key=None):
     return ForgeBaseClient(base_url, ref, api_key)
 
 
-def create_admin_client(base_url, ref, admin_token, api_key=None):
-    """Admin client: same API, plus ``client.admin.*`` (needs an admin JWT)."""
-    return ForgeBaseClient(base_url, ref, api_key, admin_token)
+def create_console_client(base_url, ref, console_token, api_key=None):
+    """Console client: same API, plus ``client.console.*`` (needs a console JWT)."""
+    return ForgeBaseClient(base_url, ref, api_key, console_token)

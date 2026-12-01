@@ -5,18 +5,18 @@
 -- Idempotent: only CREATE ... IF NOT EXISTS / DO blocks guarded by
 -- information_schema checks.
 --
--- 6.12 forge.organizations: a group of projects. Created by an admin,
--- who becomes its owner. forge.org_members links admins to an org
--- with a role (owner | admin | viewer). A project points at an org
--- through forge.projects.org_id (nullable: a project with no org
--- behaves exactly as before — owned by one admin only).
+-- 6.12 forge.organizations: a group of projects. Created by a console
+-- user, who becomes its owner. forge.org_members links console users
+-- to an org with a role (owner | admin | viewer). A project points at
+-- an org through forge.projects.org_id (nullable: a project with no
+-- org behaves exactly as before — owned by one user only).
 -- 6.11 Roles: owner = everything incl. member management; admin =
 -- full project access, no member management; viewer = read-only
 -- (GETs allowed, any write is 403). Enforced in auth.ts
--- (requireProjectAccess) and by a preHandler hook for the admin-JWT
--- routes that only call requireAdmin (see routes/platformB.ts).
+-- (requireProjectAccess) and by a preHandler hook for the console-JWT
+-- routes that only call requireConsoleUser (see routes/platformB.ts).
 -- Non-members get 404 for org projects, same as for a project owned
--- by another admin.
+-- by another console user.
 -- 6.3 forge.project_ip_allowlist: per-project list of allowed client
 -- IPs / CIDRs. Empty list = no restriction. Enforced by a Fastify
 -- preHandler hook on project-scoped routes (see routes/platformB.ts).
@@ -26,23 +26,25 @@ CREATE TABLE IF NOT EXISTS forge.organizations (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name           text NOT NULL,
   slug           text NOT NULL UNIQUE,
-  owner_admin_id uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  owner_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   created_at     timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_organizations_owner
-  ON forge.organizations(owner_admin_id, created_at DESC);
+-- (index idx_organizations_owner is created by migration 013,
+-- after the console-user rename, so upgrades do not fail on the
+-- not-yet-renamed column)
 
 -- 6.11 Org membership + role
 CREATE TABLE IF NOT EXISTS forge.org_members (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   org_id     uuid NOT NULL REFERENCES forge.organizations(id) ON DELETE CASCADE,
-  admin_id   uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  console_user_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   role       text NOT NULL CHECK (role IN ('owner', 'admin', 'viewer')),
   created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (org_id, admin_id)
+  UNIQUE (org_id, console_user_id)
 );
-CREATE INDEX IF NOT EXISTS idx_org_members_admin
-  ON forge.org_members(admin_id, created_at DESC);
+-- (index idx_org_members_console_user is created by migration 013,
+-- after the console-user rename, so upgrades do not fail on the
+-- not-yet-renamed column)
 CREATE INDEX IF NOT EXISTS idx_org_members_org
   ON forge.org_members(org_id, created_at DESC);
 

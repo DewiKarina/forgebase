@@ -4,7 +4,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { navigate, projectUrl, type ProjectPage, type Route } from '../lib/router';
-import { getAdminEmail } from '../lib/api';
+import { getConsoleEmail } from '../lib/api';
 import { Button } from './ui';
 
 export interface NavItem {
@@ -88,7 +88,7 @@ export function Shell({
   children: ReactNode;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const email = getAdminEmail();
+  const email = getConsoleEmail();
   const inProject = route.name === 'project';
 
   const sidebar = (
@@ -98,7 +98,7 @@ export function Shell({
           F
         </span>
         <span className="text-base font-semibold text-zinc-50">ForgeBase</span>
-        <span className="text-xs text-zinc-500">admin console</span>
+        <span className="text-xs text-zinc-500">console</span>
       </a>
 
       <nav className="flex-1 overflow-y-auto px-2 pb-4">

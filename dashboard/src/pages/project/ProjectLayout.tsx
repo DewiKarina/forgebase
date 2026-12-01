@@ -143,7 +143,7 @@ export default function ProjectLayout({
           <a href={`#/project/${encodeURIComponent(project.ref)}/api`} className="underline">
             API Docs
           </a>{' '}
-          page to fetch it from the server. Table creation and listing use your admin JWT and still work.
+          page to fetch it from the server. Table creation and listing use your console JWT and still work.
         </div>
       )}
       {children({

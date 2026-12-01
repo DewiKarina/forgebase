@@ -45,7 +45,7 @@ export default function RealtimePage({ project, apiKey }: ProjectPageProps) {
   const [joinedChannel, setJoinedChannel] = useState<string | null>(null);
   const [bcEvent, setBcEvent] = useState('message');
   const [bcPayload, setBcPayload] = useState('{"text": "hello room"}');
-  const [trackState, setTrackState] = useState('{"user": "admin"}');
+  const [trackState, setTrackState] = useState('{"user": "you"}');
   const [presence, setPresence] = useState<Record<string, Record<string, unknown>>>({});
   const [bcLog, setBcLog] = useState<BroadcastMsg[]>([]);
 

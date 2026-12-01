@@ -7,7 +7,7 @@
 -- 6.10 forge.usage_daily: one row per project per day per route group.
 --     Incremented by a Fastify onResponse hook (see platformExtras.ts);
 --     no per-request row, no unbounded growth (one row per group per day).
--- 6.13 forge.admin_api_tokens: personal access tokens for admins, for
+-- 6.13 forge.management_tokens: personal access tokens for console users, for
 --     the Management API. Only the SHA-256 hash is stored; the token
 --     itself is shown once at creation and never again. Revocation sets
 --     revoked_at (the row is kept for audit).
@@ -30,10 +30,10 @@ CREATE TABLE IF NOT EXISTS forge.usage_daily (
 CREATE INDEX IF NOT EXISTS idx_usage_daily_day
   ON forge.usage_daily(day DESC);
 
--- 6.13 Admin personal access tokens (Management API)
-CREATE TABLE IF NOT EXISTS forge.admin_api_tokens (
+-- 6.13 Management API personal access tokens
+CREATE TABLE IF NOT EXISTS forge.management_tokens (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  admin_id     uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  console_user_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   name         text NOT NULL,
   token_hash   text NOT NULL UNIQUE,
   token_prefix text NOT NULL,
@@ -41,8 +41,9 @@ CREATE TABLE IF NOT EXISTS forge.admin_api_tokens (
   last_used_at timestamptz,
   revoked_at   timestamptz
 );
-CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_admin
-  ON forge.admin_api_tokens(admin_id, created_at DESC);
+-- (index idx_management_tokens_console_user is created by migration 013,
+-- after the console-user rename, so upgrades do not fail on the
+-- not-yet-renamed column)
 
 -- 6.8 Log drains
 CREATE TABLE IF NOT EXISTS forge.log_drains (

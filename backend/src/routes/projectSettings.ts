@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, requireConsoleProject } from "../auth";
+import { requireConsoleUser, requireConsoleProject } from "../auth";
 import { badRequest, ApiError } from "../util";
 import { logAudit } from "./audit";
 
@@ -121,19 +121,19 @@ export async function enforceStorageSettings(
 }
 
 export function registerProjectSettingsRoutes(app: FastifyInstance): void {
-  // GET /api/v1/:ref/settings (admin) — merged settings incl. defaults.
+  // GET /api/v1/:ref/settings (console) — merged settings incl. defaults.
   app.get("/api/v1/:ref/settings", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
     return getProjectSettings(ref);
   });
 
-  // PUT /api/v1/:ref/settings (admin) {allow_signup?, password_min_length?,
+  // PUT /api/v1/:ref/settings (console) {allow_signup?, password_min_length?,
   //   max_upload_bytes?, default_bucket_public?} — partial update, returns
   // the merged settings.
   app.put("/api/v1/:ref/settings", async (req) => {
     const { ref } = req.params as { ref: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const patch = validateSettingsPatch(body);
     if (Object.keys(patch).length === 0)
@@ -144,7 +144,7 @@ export function registerProjectSettingsRoutes(app: FastifyInstance): void {
       JSON.stringify(merged),
       ref,
     ]);
-    await logAudit(admin.email, "project.settings_update", ref, { settings: patch });
+    await logAudit(user.email, "project.settings_update", ref, { settings: patch });
     return merged;
   });
 }

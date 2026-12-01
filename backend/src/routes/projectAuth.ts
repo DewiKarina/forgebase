@@ -7,7 +7,7 @@ import {
   issueUserSession,
   getProjectByRef,
   requireEndUser,
-  requireAdmin,
+  requireConsoleUser,
   requireConsoleProject,
 } from "../auth";
 import { badRequest, ApiError } from "../util";
@@ -105,7 +105,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
     return { user: rows[0] };
   });
 
-  // GET /auth/:ref/users (admin) -> paginated end-user list, no password hashes
+  // GET /auth/:ref/users (console) -> paginated end-user list, no password hashes
   app.get("/auth/:ref/users", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -126,11 +126,11 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
     return { data: rows, count: countRes.rows[0].c, limit, offset };
   });
 
-  // PATCH /auth/:ref/users/:id (admin) {banned?, password?, metadata?}
+  // PATCH /auth/:ref/users/:id (console) {banned?, password?, metadata?}
   // — ban/unban, change password (min 8 chars, hashed), merge metadata.
   app.patch("/auth/:ref/users/:id", async (req) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const sets: string[] = [];
     const params: unknown[] = [id, ref];
@@ -157,20 +157,20 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       params,
     );
     if (rows.length === 0) throw new ApiError(404, "user not found");
-    await logAudit(admin.email, "user.update", ref, { user_id: id, fields: sets.map((s) => s.split(" ")[0]) });
+    await logAudit(user.email, "user.update", ref, { user_id: id, fields: sets.map((s) => s.split(" ")[0]) });
     return rows[0];
   });
 
-  // DELETE /auth/:ref/users/:id (admin) — remove an end user
+  // DELETE /auth/:ref/users/:id (console) — remove an end user
   app.delete("/auth/:ref/users/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const { admin } = await requireConsoleProject(req, ref);
+    const { user } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.users WHERE id = $1 AND project_ref = $2 RETURNING id",
       [id, ref],
     );
     if (rows.length === 0) throw new ApiError(404, "user not found");
-    await logAudit(admin.email, "user.delete", ref, { user_id: id });
+    await logAudit(user.email, "user.delete", ref, { user_id: id });
     return reply.code(204).send();
   });
 }

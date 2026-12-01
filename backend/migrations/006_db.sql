@@ -30,17 +30,18 @@ CREATE TABLE IF NOT EXISTS forge.webhook_deliveries (
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook
   ON forge.webhook_deliveries(webhook_id, created_at DESC);
 
--- 1.9 Saved SQL queries (per admin, optionally scoped to a project).
+-- 1.9 Saved SQL queries (per console user, optionally scoped to a project).
 CREATE TABLE IF NOT EXISTS forge.saved_queries (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  owner_admin_id uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  owner_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   project_ref    text REFERENCES forge.projects(ref) ON DELETE CASCADE,
   name           text NOT NULL,
   sql            text NOT NULL,
   created_at     timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_saved_queries_admin
-  ON forge.saved_queries(owner_admin_id, created_at DESC);
+-- (index idx_saved_queries_console_user is created by migration 013,
+-- after the console-user rename, so upgrades do not fail on the
+-- not-yet-renamed column)
 
 -- 1.17 Column privileges: per-column read/write grants per role.
 -- No row = full access (the open default). A row with can_read=false

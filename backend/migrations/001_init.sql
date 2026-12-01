@@ -4,24 +4,25 @@
 
 CREATE SCHEMA IF NOT EXISTS forge;
 
--- Admin accounts (dashboard owners)
-CREATE TABLE IF NOT EXISTS forge.admins (
+-- Console accounts (console users — there is no privileged role)
+CREATE TABLE IF NOT EXISTS forge.console_users (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email        text NOT NULL UNIQUE,
   password_hash text NOT NULL,
-  role         text NOT NULL DEFAULT 'user' CHECK (role IN ('owner', 'user')),
   created_at   timestamptz NOT NULL DEFAULT now()
 );
 
--- Admin refresh tokens (stored hashed, 7 day lifetime)
+-- Console refresh tokens (stored hashed, 7 day lifetime)
 CREATE TABLE IF NOT EXISTS forge.refresh_tokens (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  admin_id   uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  console_user_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   token_hash text NOT NULL,
   expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_admin ON forge.refresh_tokens(admin_id);
+-- (index idx_refresh_tokens_console_user is created by migration 013,
+-- after the console-user rename, so upgrades do not fail on the
+-- not-yet-renamed column)
 
 -- Projects. Each project owns one Postgres schema p_<ref>.
 CREATE TABLE IF NOT EXISTS forge.projects (
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS forge.projects (
   api_key        text NOT NULL UNIQUE,
   anon_key       text NOT NULL UNIQUE,
   jwt_secret     text NOT NULL,
-  owner_admin_id uuid NOT NULL REFERENCES forge.admins(id) ON DELETE CASCADE,
+  owner_id uuid NOT NULL REFERENCES forge.console_users(id) ON DELETE CASCADE,
   created_at     timestamptz NOT NULL DEFAULT now()
 );
 

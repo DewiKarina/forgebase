@@ -83,16 +83,16 @@ await fb.auth.mfaChallenge(login.data.mfa_token, '123456');
 fb.onAuthStateChange((session) => console.log(session?.user.email ?? 'signed out'));
 ```
 
-## Admin client
+## Console client
 
 ```ts
-import { createAdminClient } from 'forgebase-js';
+import { createConsoleClient } from 'forgebase-js';
 
-const admin = createAdminClient('http://localhost:3000', 'my-project-ref', '<ADMIN_JWT>', 'fbk_...');
-await admin.admin.createProject('My App');
-await admin.admin.sql('SELECT * FROM todos', { projectRef: 'my-project-ref' });
-await admin.admin.listUsers('my-project-ref');
-await admin.admin.getAuditLog('my-project-ref');
+const client = createConsoleClient('http://localhost:3000', 'my-project-ref', '<CONSOLE_JWT>', 'fbk_...');
+await client.console.createProject('My App');
+await client.console.sql('SELECT * FROM todos', { projectRef: 'my-project-ref' });
+await client.console.listUsers('my-project-ref');
+await client.console.getAuditLog('my-project-ref');
 ```
 
 ## Test

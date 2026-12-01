@@ -6,7 +6,7 @@
 2. Create the database and apply the schema (see the root `README.md`,
    Quick start).
 3. Copy `backend/.env.example` to `backend/.env` and set
-   `ADMIN_JWT_SECRET` to a random value.
+   `FORGE_JWT_SECRET` to a random value.
 
 ## Running locally
 

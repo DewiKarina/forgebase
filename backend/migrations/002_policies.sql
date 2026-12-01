@@ -6,7 +6,7 @@
 --   allowed: false = deny, true = allow (optionally only rows whose
 --   filter_column equals filter_value)
 -- No policies for a (table, role, operation) = open (the v0.1 behaviour).
--- Admin JWT and the project API key always bypass policies.
+-- Console JWT and the project API key always bypass policies.
 
 CREATE TABLE IF NOT EXISTS forge.table_policies (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),

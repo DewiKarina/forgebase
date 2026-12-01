@@ -1,6 +1,6 @@
 # ForgeBase Dashboard
 
-Admin console for ForgeBase, a self-hosted Backend-as-a-Service. React
+Console for ForgeBase, a self-hosted Backend-as-a-Service. React
 19 + Vite + TypeScript + Tailwind CSS. It implements the API contract in
 `../SPEC.md` section 4.
 
@@ -29,8 +29,8 @@ production the backend serves `dist/`.
 
 ## Pages
 
-- **Login** — admin signup (`POST /auth/admin/signup`) and login
-  (`POST /auth/admin/login`). The JWT is stored in localStorage.
+- **Login** — signup (`POST /auth/signup`) and login
+  (`POST /auth/login`). The JWT is stored in localStorage.
 - **Projects** — list (`GET /projects`), create (`POST /projects`; the
   returned `apiKey`/`anonKey` are shown once and saved in the browser),
   delete.
@@ -59,7 +59,7 @@ production the backend serves `dist/`.
 - Project keys are returned only in the create response. The dashboard
   saves them in localStorage at creation and offers a paste-keys form
   in API Docs for projects created elsewhere.
-- There is no admin endpoint to list a project's end users, list
+- There is no endpoint to list a project's end users, list
   deployed functions, or delete a storage file from the dashboard; the
   corresponding API operations are likewise not part of this release.
   Storage file deletion is available through the backend API

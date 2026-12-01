@@ -27,15 +27,15 @@ import AdvisorsPage from './pages/project/AdvisorsPage';
 import BackupsPage from './pages/project/BackupsPage';
 import LogsPage from './pages/project/LogsPage';
 import { Shell } from './components/layout';
-import { clearAdminSession, getAdminToken } from './lib/api';
+import { clearConsoleSession, getConsoleToken } from './lib/api';
 import { useHashRoute } from './lib/router';
 
 export default function App() {
-  const [authed, setAuthed] = useState<boolean>(() => getAdminToken() !== null);
+  const [authed, setAuthed] = useState<boolean>(() => getConsoleToken() !== null);
   const route = useHashRoute();
 
   function logout() {
-    clearAdminSession();
+    clearConsoleSession();
     setAuthed(false);
     window.location.hash = '#/';
   }
@@ -46,7 +46,7 @@ export default function App() {
   }
 
   if (!authed) {
-    // OAuth callbacks land here as #admin_token=... — Login reads the
+    // OAuth callbacks land here as #console_token=... — Login reads the
     // tokens out of the hash, so it must render for those too.
     return <Login onLoggedIn={handleLoggedIn} />;
   }
@@ -119,19 +119,19 @@ export default function App() {
       );
     case 'organizations':
       return (
-        <Shell route={route} title="Organizations" subtitle="Share projects with other admins, with roles." onLogout={logout}>
+        <Shell route={route} title="Organizations" subtitle="Share projects with other users, with roles." onLogout={logout}>
           <Organizations />
         </Shell>
       );
     case 'audit':
       return (
-        <Shell route={route} title="Audit Logs" subtitle="Every admin write, newest first." onLogout={logout}>
+        <Shell route={route} title="Audit Logs" subtitle="Every console write, newest first." onLogout={logout}>
           <AuditLogs />
         </Shell>
       );
     case 'settings':
       return (
-        <Shell route={route} title="Settings" subtitle="Admin account, server health and environment." onLogout={logout}>
+        <Shell route={route} title="Settings" subtitle="Your account, server health and environment." onLogout={logout}>
           <Settings />
         </Shell>
       );

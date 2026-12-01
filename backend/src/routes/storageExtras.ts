@@ -5,7 +5,7 @@ import * as path from "path";
 import { pipeline } from "stream/promises";
 import { pool } from "../db";
 import {
-  requireAdmin,
+  requireConsoleUser,
   requireConsoleProject,
   requireProjectAccess,
   getProjectByRef,
@@ -78,7 +78,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   );
 
   // ---- 3.7 Signed URLs ----
-  // POST /storage/v1/:ref/buckets/:bucket/signed-url (api key or admin)
+  // POST /storage/v1/:ref/buckets/:bucket/signed-url (api key or console)
   // {path, expires_in?} -> {signed_url, url, expires_at, expires_in, bucket, path}
   // The token is a stateless HMAC-SHA256 over ref/bucket/path/expires,
   // keyed with the project's per-project JWT secret (never returned by
@@ -88,7 +88,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     const { ref, bucket } = req.params as { ref: string; bucket: string };
     const access = await requireProjectAccess(req, ref);
     if (access.role !== "service") {
-      throw forbidden("only the project API key or an admin can create signed URLs");
+      throw forbidden("only the project API key or a console user with access can create signed URLs");
     }
     await requireBucket(ref, bucket);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -123,7 +123,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   });
 
   // ---- 3.2 Storage policies ----
-  // GET /storage/v1/:ref/policies (admin) — all policies for the project
+  // GET /storage/v1/:ref/policies (console) — all policies for the project
   app.get("/storage/v1/:ref/policies", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -135,7 +135,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // GET /storage/v1/:ref/buckets/:bucket/policies (admin)
+  // GET /storage/v1/:ref/buckets/:bucket/policies (console)
   app.get("/storage/v1/:ref/buckets/:bucket/policies", async (req) => {
     const { ref, bucket } = req.params as { ref: string; bucket: string };
     await requireConsoleProject(req, ref);
@@ -148,7 +148,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // POST /storage/v1/:ref/buckets/:bucket/policies (admin)
+  // POST /storage/v1/:ref/buckets/:bucket/policies (console)
   // {role: anon|authenticated, can_read?, can_write?} — upsert per (bucket, role)
   app.post("/storage/v1/:ref/buckets/:bucket/policies", async (req, reply) => {
     const { ref, bucket } = req.params as { ref: string; bucket: string };
@@ -171,7 +171,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     return reply.code(201).send(rows[0]);
   });
 
-  // DELETE /storage/v1/:ref/buckets/:bucket/policies/:id (admin)
+  // DELETE /storage/v1/:ref/buckets/:bucket/policies/:id (console)
   app.delete(
     "/storage/v1/:ref/buckets/:bucket/policies/:id",
     async (req, reply) => {

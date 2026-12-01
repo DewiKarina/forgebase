@@ -109,7 +109,7 @@ export default function SqlTab({ ref }: { ref: string }) {
       <Card>
         <h2 className="mb-1 text-sm font-semibold text-zinc-100">Saved queries</h2>
         <p className="mb-3 text-xs leading-relaxed text-zinc-500">
-          Snippets saved to your admin account for this project. Click one to load it into
+          Snippets saved to your account for this project. Click one to load it into
           the editor, or delete it. Saving stores the current editor text under a name.
         </p>
         <ErrorBox error={savedError} />

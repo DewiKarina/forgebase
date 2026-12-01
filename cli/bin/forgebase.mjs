@@ -3,7 +3,7 @@
  * forgebase CLI — login, projects, SQL, tables, functions, users.
  * Dependency-free: Node built-ins only (fetch, fs, os, readline).
  *
- *   forgebase login --url http://localhost:3000 --email admin@example.com
+ *   forgebase login --url http://localhost:3000 --email you@example.com
  *   forgebase projects list
  *   forgebase projects create "My App"
  *   forgebase sql --project my-app --query "SELECT * FROM todos"
@@ -13,7 +13,7 @@
  *   forgebase users list --project my-app
  *   forgebase logout
  *
- * Login stores the URL + admin JWT + refresh token in ~/.forgebaserc
+ * Login stores the URL + console JWT + refresh token in ~/.forgebaserc
  * (mode 0600). The access token lives 15 minutes; the CLI refreshes it
  * automatically with the stored refresh token when it expires.
  */
@@ -154,8 +154,8 @@ async function api(path, { method = "GET", body, token } = {}) {
   return { status: res.status, data };
 }
 
-/** Admin token, refreshed automatically when expired. */
-async function adminToken() {
+/** Console token, refreshed automatically when expired. */
+async function consoleToken() {
   const rc = loadRc();
   if (!rc?.token) die("not logged in — run `forgebase login` first");
   // A cheap probe: list projects. 401 means the access token expired.
@@ -185,14 +185,14 @@ const HELP = `forgebase ${VERSION} — command-line client for ForgeBase
 
 Usage: forgebase <command> [args] [--flags]
 
-  login [--url URL] [--email EMAIL]      Log in as admin (prompts for anything missing)
+  login [--url URL] [--email EMAIL]      Log in as a console user (prompts for anything missing)
   logout                                 Forget the saved session
   projects list                          List projects
   projects create <name>                 Create a project (prints ref + keys)
   projects delete <ref>                  Delete a project (asks for confirmation)
   projects keys <ref>                    Show a project's API keys
   sql --project <ref> --query <sql> [--allow-write]
-                                         Run SQL as admin
+                                         Run SQL as a console user
   tables list --project <ref>            List tables of a project
   tables rows --project <ref> --table <name> [--limit N]
                                          List rows of a table
@@ -223,13 +223,13 @@ async function main() {
   if (cmd === "login") {
     const { flags } = parseArgs(args);
     const url = flags.url || (await prompt("ForgeBase URL: "));
-    const email = flags.email || (await prompt("Admin email: "));
+    const email = flags.email || (await prompt("Email: "));
     const password = flags.password || (await prompt("Password: ", true));
     if (!url || !email || !password) die("url, email and password are required");
     const base = url.replace(/\/$/, "");
     let res;
     try {
-      res = await fetch(`${base}/auth/admin/login`, {
+      res = await fetch(`${base}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password }),
@@ -255,7 +255,7 @@ async function main() {
 
   if (cmd === "projects") {
     const [sub, ...rest] = args;
-    const token = await adminToken();
+    const token = await consoleToken();
     if (sub === "list") {
       const { status, data } = await api("/projects", { token });
       if (status !== 200) die(`HTTP ${status}: ${JSON.stringify(data)}`);
@@ -303,7 +303,7 @@ async function main() {
     const ref = await requireProject(flags);
     const query = flags.query || flags.q;
     if (!query) die("usage: forgebase sql --project <ref> --query <sql>");
-    const token = await adminToken();
+    const token = await consoleToken();
     const { status, data } = await api("/api/v1/sql", {
       method: "POST",
       token,
@@ -316,7 +316,7 @@ async function main() {
 
   if (cmd === "tables") {
     const [sub, ...rest] = args;
-    const token = await adminToken();
+    const token = await consoleToken();
     const { flags } = parseArgs(rest);
     const ref = await requireProject(flags);
     if (sub === "list") {
@@ -342,7 +342,7 @@ async function main() {
 
   if (cmd === "functions") {
     const [sub, ...rest] = args;
-    const token = await adminToken();
+    const token = await consoleToken();
     const { flags } = parseArgs(rest);
     const ref = await requireProject(flags);
     if (sub === "list") {
@@ -413,7 +413,7 @@ async function main() {
 
   if (cmd === "users") {
     const [sub, ...rest] = args;
-    const token = await adminToken();
+    const token = await consoleToken();
     const { flags } = parseArgs(rest);
     const ref = await requireProject(flags);
     if (sub === "list") {

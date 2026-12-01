@@ -389,7 +389,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
       if (sortCol) params.set('order', `${sortCol}.${sortDir}`);
       const res = await api<RowsResponse>(`/api/v1/${ref}/tables/${selected}?${params.toString()}`, {
         apiKey,
-        admin: false,
+        console: false,
       });
       setRows(res.data ?? []);
       setRowsCount(res.count ?? res.data?.length ?? 0);
@@ -457,7 +457,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
         const raw = rowValues[col.name] ?? '';
         row[col.name] = parseValue(raw, col.type);
       }
-      await api(`/api/v1/${ref}/tables/${selectedTable.name}`, { method: 'POST', apiKey, admin: false, body: row });
+      await api(`/api/v1/${ref}/tables/${selectedTable.name}`, { method: 'POST', apiKey, console: false, body: row });
       setRowValues({});
       await loadRows();
     } catch (err) {
@@ -524,7 +524,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
       await api(`/api/v1/${ref}/tables/${selectedTable.name}?id=eq.${encodeURIComponent(String(idVal))}`, {
         method: 'DELETE',
         apiKey,
-        admin: false,
+        console: false,
       });
       await loadRows();
     } catch (err) {
@@ -552,7 +552,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
       await api(`/api/v1/${ref}/tables/${selectedTable.name}?id=eq.${encodeURIComponent(String(idVal))}`, {
         method: 'PATCH',
         apiKey,
-        admin: false,
+        console: false,
         body: { [column]: value },
       });
       setEditingCell(null);
@@ -1072,7 +1072,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
               <p className="mb-3 text-xs leading-relaxed text-zinc-500">
                 Policies control what the <code className="font-mono">anon</code> key and signed-in
                 end-users (<code className="font-mono">authenticated</code>) may do. No policy =
-                open (anyone with a key can read/write). The project API key and admin JWT always
+                open (anyone with a key can read/write). The project API key and console JWT always
                 bypass policies. A policy with a filter only allows rows whose column equals the
                 value.
               </p>
@@ -1264,7 +1264,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                 <code className="font-mono">authenticated</code>. No entry means full access. A
                 denied read strips the column from SELECT results for that role; a denied
                 write rejects inserts/updates that include the column with a 400 naming it.
-                The project API key and admin JWT always bypass these.
+                The project API key and console JWT always bypass these.
               </p>
               <ErrorBox error={colPrivsError} />
               {colPrivs.length === 0 ? (

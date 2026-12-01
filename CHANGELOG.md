@@ -6,19 +6,22 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Google OAuth is now the main console sign-in: `GET /auth/google/url` + `GET /auth/google/callback` verify the Google `id_token` against Google's JWKS (RS256 signature, issuer, audience, expiry) and create-or-link a plain console user by verified email; GitHub OAuth works the same way (`GET /auth/github/url` + `/auth/github/callback`). The login page shows "Continue with Google" above the email/password form. Both return an honest 501 when unconfigured — never a fake login. Verified by `backend/test-google-oauth.sh` (mock Google: valid id_token creates/links a user and returns a working JWT; bad-signature/expired id_token → 401; userinfo fallback works) and E2E step 126 (501s when unconfigured). Setup for a live instance: create a Google OAuth client and set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI=https://forge.sbmedia.my.id/auth/google/callback` in Railway (same for GitHub with `GITHUB_*`).
+- Refresh-token rotation is now usable end to end: `POST /auth/refresh` returns `{token, refreshToken}` (it used to discard the new refresh token, so refresh was effectively one-shot). The dashboard stores the rotated token and auto-refreshes on 401, retrying once; the CLI already stored it when present. E2E step 124: fresh login → refresh returns a different refresh token → second refresh works → old token 401 → new access token works.
+- List pagination past 1000 rows verified and documented: the REST list endpoint already supports `limit` (≤1000) + `offset`, and the dashboard pages with it. E2E step 125 inserts 1050 rows via batch and reads pages 1000 + 50 + tail 10. (The CMS panel showing 1000 of 1385 comments was the panel fetching one page without paging — not a ForgeBase bug.)
 
-- Public signup + account roles (migration `012_account_roles.sql`): `POST /auth/signup` (password 12+ characters) creates a regular user account — anyone can sign up and use the dashboard, like Supabase. `forge.admins.role` is `owner` (the seeded admin, or the earliest account on existing installs, or the first signup when no owner exists) or `user`. The owner sees and manages every project; regular users only see and manage their own projects (plus org projects they belong to). Ownership is enforced server-side on every project route (`requireConsoleProject` in `auth.ts`, plus the `enforceProjectGuards` preHandler hook and `requireProjectAccess`): non-members get 404, org viewers get 403 on writes. `POST /auth/admin/signup` is kept as a legacy alias and now also creates a regular user (it used to mint a full admin for anyone who called it). The SQL editor requires a `projectRef` from regular users and never lets them touch the `forge` schema; the audit log is scoped to the caller's accessible projects. Extensions/roles stay available to any console account (they are instance-level, allowlisted, and cannot expose another account's project data).
+- Public signup + account roles (migration `012_account_roles.sql`): `POST /auth/signup` (password 12+ characters) creates a console user account — anyone can sign up and use the dashboard, like Supabase. Every account is a plain console user (no privileged role — the global owner role was removed in this release, see below). Each user only sees and manages their own projects (plus org projects they belong to). Ownership is enforced server-side on every project route (`requireConsoleProject` in `auth.ts`, plus the `enforceProjectGuards` preHandler hook and `requireProjectAccess`): non-members get 404, org viewers get 403 on writes. The old privileged-signup alias that minted a privileged account for anyone who called it was removed in this release. The SQL editor requires a `projectRef` from regular users and never lets them touch the `forge` schema; the audit log is scoped to the caller's accessible projects. Extensions/roles stay available to any console account (they are instance-level, allowlisted, and cannot expose another account's project data).
   migration `011_studio.sql`, E2E steps 116–120): Table Editor spreadsheet
   view (8.2 — server-side text search `?search=` across all columns (new
   row-list param, ILIKE on the text cast, `%`/`_` escaped), per-column
   filters and header sort via the real row-list endpoint, inline row edit
   via PATCH `?id=eq.<id>` with error display, pagination; dashboard
   `TablesTab.tsx`), API Docs live try-it-out (8.4 — pick an endpoint, fill
-  params, send with the real project API key or admin JWT, see the real
+  params, send with the real project API key or console JWT, see the real
   HTTP status + body; dashboard `ApiDocsTab.tsx`), Logs viewer (8.5 —
   `GET /api/v1/:ref/logs?type=function|audit` over the real stored
   `forge.function_logs` / `forge.audit_log`, filters by function/level/
-  trigger and action/admin, newest first, paginated; dashboard Logs page),
+  trigger and action/console-user, newest first, paginated; dashboard Logs page),
   per-project settings (8.7 — `GET/PUT /api/v1/:ref/settings` on
   `forge.projects.settings`: `allow_signup` enforced in signup (403 when
   off), `password_min_length` enforced instead of the hardcoded 8,
@@ -35,7 +38,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   note was stale, corrected, nothing rebuilt), and a Python client (7.2
   — `clients/forgebase-py/`, Python 3 stdlib only, no pip dependencies:
   `create_client(url, ref, api_key)` with auth, query builder, storage,
-  functions, admin client, every method returning `(data, error)`;
+  functions, console client, every method returning `(data, error)`;
   realtime is honestly out of scope — the stdlib has no WebSocket client
   — and is documented as such, not faked; `test-client.py` ALL PASS
   against the live backend).
@@ -44,14 +47,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   migration `010_platform_b.sql`, E2E steps 110–115): organizations
   (6.12 — `forge.organizations` + `forge.org_members`, projects link
   via `forge.projects.org_id`; create/list/get/delete orgs, transfer a
-  project in/out — project owner only, moving in requires owner/admin
-  membership of the target org; dashboard Organizations page),
+  project in/out — project owner only, moving in requires an owner or admin member
+  of the target org; dashboard Organizations page),
   team management (6.11 — roles owner/admin/viewer on org membership;
   viewer is read-only, any write is 403; non-members get 404;
-  enforced in `auth.ts` (`getAdminProjectAccess` +
+  enforced in `auth.ts` (`getConsoleProjectAccess` +
   `requireProjectAccess`) and by a Fastify `preHandler` hook for the
-  admin routes that only call the synchronous `requireAdmin()` —
-  members must be existing admins, looked up by email, no invites to
+  console routes that only call the synchronous `requireConsoleUser()` —
+  members must be existing console users, looked up by email, no invites to
   nonexistent users; dashboard member list with role selector),
   network restrictions (6.3 — per-project IP/CIDR allowlist in
   `forge.project_ip_allowlist`, empty = no restriction, enforced by
@@ -71,7 +74,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Streamable HTTP, protocol 2024-11-05: `initialize`, `tools/list`,
   `tools/call`, `ping`; tools `list_projects`, `create_project`,
   `list_tables`, `run_sql`, `invoke_function`, `list_users` each run
-  the real backend operation; auth by admin JWT or Management API
+  the real backend operation; auth by console JWT or Management API
   token; per-project IP allowlists enforced; no SSE streaming
   notifications — documented, `GET /mcp` is 405; dashboard Settings
   page documents the endpoint + client config). Honest limits:
@@ -95,10 +98,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   drains (6.8 — per-project HTTP endpoints receive audit-log entries as
   JSON batches, fire-and-forget with a delivery log, optional secret
   header stored server-side and never returned; drain URLs are
-  admin-configured and may point at a private target by design, same
+  console-user-configured and may point at a private target by design, same
   policy as webhooks; dashboard Project Settings page with test-send),
-  Management API (6.13 — personal access tokens `fbm_…` for admins in
-  `forge.admin_api_tokens`, only the SHA-256 hash stored, shown once at
+  Management API (6.13 — personal access tokens `fbm_…` for console users in
+  `forge.management_tokens`, only the SHA-256 hash stored, shown once at
   creation, revocable; the token alone authenticates
   `/api/v1/management/projects` list/create/delete + project keys — no
   session JWT is accepted there; dashboard Settings page to
@@ -133,7 +136,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per-function 5-field cron in UTC in `forge.function_schedules`,
   evaluated by a server-side ticker every 10 s that invokes due
   functions with `ctx.trigger === 'cron'`; every cron run writes a log
-  row and a run record; admin endpoints to set/clear/list schedules
+  row and a run record; console-user endpoints to set/clear/list schedules
   with last run / next run / last status; dashboard schedule form),
   function versioning (5.7 — every deploy appends a row to
   `forge.function_versions`; list/get-one-version endpoints and a
@@ -163,7 +166,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (allowlisted `pgcrypto, uuid-ossp, pg_trgm, hstore,
   pg_stat_statements, vector`; dashboard Extensions page), database roles
   (list/create/drop Postgres roles, database-global, never superuser;
-  dashboard Roles page), saved SQL queries (per admin, optional project
+  dashboard Roles page), saved SQL queries (per console user, optional project
   scope; SQL Editor sidebar), basic GraphQL (`POST /graphql/v1/:ref`,
   `graphql` npm package, schema built from project tables, filter args +
   `orderBy`/`limit`/`offset`, same RLS/column-privilege enforcement as
@@ -196,7 +199,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per-project JWT secret, which is never returned; downloads a private
   file with no auth until expiry, then 403), storage policies (3.2 —
   per-bucket read/write grants per role `anon`/`authenticated` in
-  `forge.storage_policies`, admin CRUD + dashboard Storage page,
+  `forge.storage_policies`, console-user CRUD + dashboard Storage page,
   enforced on download/list/upload/delete; deny-anon-read is a 403,
   allow-anon-read opens a private bucket, service role bypasses),
   image transformations (3.3 — `?width=&height=&format=webp|jpeg|png`
@@ -243,8 +246,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   builder (`from(table).select/insert/update/delete` with `eq`/`neq`/
   `gt`/`gte`/`lt`/`lte`/`like`/`order`/`limit`/`offset`/`single`),
   storage (buckets, upload/download/list/remove), functions invoke,
-  realtime channels (INSERT/UPDATE/DELETE over WebSocket), and an
-  admin client (projects, SQL, users, audit log). Every method returns
+  realtime channels (INSERT/UPDATE/DELETE over WebSocket), and a
+  console client (projects, SQL, users, audit log). Every method returns
   `{data, error}`. Verified by `test-client.mjs` (ALL PASS against a
   live backend).
 - `forgebase` CLI (`cli/`, dependency-free Node 20+): login (session in
@@ -262,17 +265,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   secret, `otpauth://` URL, 30 s window, ±1 step tolerance; enroll /
   verify / challenge; login answers `{mfa_required: true, mfa_token}`
   when MFA is enabled), email templates (per-project `confirm` /
-  `reset` / `magic` with `{{link}}` / `{{email}}` placeholders, admin
+  `reset` / `magic` with `{{link}}` / `{{email}}` placeholders, console-user
   CRUD, built-in defaults), auth hooks (per-project `signup` / `login`
   / `password_reset` → edge function, delivery log), user management
-  (ban/unban, admin password change, metadata merge, `last_sign_in_at`
+  (ban/unban, console-user password change, metadata merge, `last_sign_in_at`
   on every login), and sessions (`forge.user_sessions`, 7 d expiry,
   JWT `sid` claim; revoked sessions invalidate their JWT; list +
   revoke endpoints). Email is sent with nodemailer when `SMTP_HOST`
-  is set, otherwise queued in `forge.outbox` (admin-only list).
+  is set, otherwise queued in `forge.outbox` (console-user-only list).
   Optional Turnstile/hCaptcha on end-user signup/login
   (`TURNSTILE_SECRET_KEY` / `HCAPTCHA_SECRET_KEY`; no captcha required
-  when unset). GitHub OAuth for admin sign-in (same 501-when-unconfigured
+  when unset). GitHub OAuth for console sign-in (same 501-when-unconfigured
   behaviour as Google). Dashboard: Auth page now has ban/unban,
   change-password + metadata management, last-sign-in column, email
   template editor, auth-hook management with delivery log, and the
@@ -284,7 +287,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   TOTP code computed in the test, signup hook recording a row,
   ban/unban + password/metadata change, session revoke killing the
   JWT, GitHub 501, captcha-free signup with no keys set, outbox
-  admin-only access).
+  console-user-only access).
+
+### Removed
+
+- The global admin/owner role is gone entirely (migration `013_remove_admin.sql`): no seeded admin account, no `ADMIN_EMAIL` / `ADMIN_PASSWORD` env vars, no `seed.ts`, no `POST /auth/admin/login` and no `/auth/admin/signup` alias — both now 404. One shared console login for everyone: `POST /auth/login` (email+password) + Google/GitHub OAuth. Every console account is a plain user in `forge.console_users` (renamed from `forge.admins`); project ownership stays per-project via `forge.projects.owner_id` (creator = owner of that project only). Org-level roles (`owner`/`admin`/`viewer` per org) are unchanged. `ADMIN_JWT_SECRET` is renamed to `FORGE_JWT_SECRET` with no fallback — the backend refuses to start without it, so set `FORGE_JWT_SECRET` in Railway before redeploying (same value keeps existing sessions valid). The old TEST project `cms-sbmedia` (owned by the deleted admin account) becomes ownerless/invisible after this change — test data only, left as is. `grep -ri admin` across backend, dashboard, docs, scripts and clients is clean except the per-org `admin` role, the `013_remove_admin.sql` migration filename, and the E2E alias-404 probes that deliberately call the deleted paths.
+- `createAdminClient` / `create_admin_client` are renamed to `createConsoleClient` / `create_console_client` in both clients (`forgebase-js`, `forgebase-py`); the `client.admin.*` namespace is now `client.console.*`.
+
+### Fixed
+
+- jsonb string scalars via REST no longer fail 400 (regression from v1's 201): `validateValue` now always serialises jsonb to JSON text, so JSON-encoded strings round-trip and JS arrays are stored as JSON instead of being serialised as Postgres array literals by node-postgres. Plain (non-JSON) strings still fail 400. E2E step 122.
+- Invalid/empty UUID filters no longer return 500: `GET ?id=eq.not-a-uuid` and `?id=eq.` now return 400 (uuid/integer/real/boolean/timestamp/jsonb filter values are validated before the query reaches Postgres). E2E step 123.
+- `POST /auth/refresh` returns the rotated refresh token (see Added above). E2E step 124.
 
 ### Fixed
 
@@ -296,22 +310,22 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   plus a dashboard SQL Editor tab.
 - Row Level Security: per-table policies (`forge.table_policies`)
   for roles `anon` / `authenticated`, enforced in auto REST and batch;
-  admin JWT and project API key bypass; dashboard UI in the Tables tab.
+  console JWT and project API key bypass; dashboard UI in the Tables tab.
 - API key management: `GET /projects/:ref/keys` and
   `POST /projects/:ref/keys/rotate` (regenerates both keys and the
   project JWT secret); dashboard API Docs tab shows keys and a Rotate
   button.
-- End-user list: admin-only paginated `GET /auth/:ref/users` (no
+- End-user list: console-user-only paginated `GET /auth/:ref/users` (no
   password hashes) and `DELETE /auth/:ref/users/:id`; dashboard Auth
   tab shows the list.
 - Batch transactions: `POST /api/v1/:ref/batch` runs up to 50
   inserts/updates/deletes in one Postgres transaction (all or
   nothing), with RLS enforced per operation.
-- Server secrets: `forge.project_secrets` with admin-only set/list/
+- Server secrets: `forge.project_secrets` with console-user-only set/list/
   delete endpoints; values are never returned over HTTP, and edge
   functions read them as `ctx.secrets`.
-- Audit log: `forge.audit_log` records every admin write (table,
-  policy, key, secret, user, SQL write); `GET /api/v1/audit` (admin,
+- Audit log: `forge.audit_log` records every console-user write (table,
+  policy, key, secret, user, SQL write); `GET /api/v1/audit` (console-user,
   paginated, filterable by project).
 - Schema changes: add/drop columns on existing tables; foreign keys
   via `references: {table, column, onDelete}` in column definitions
@@ -324,7 +338,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `#/settings`, `#/project/:ref/:page`). New pages: Home overview with
   live stats from the real endpoints (projects, tables, users, buckets,
   functions, audit), global Audit Logs page (project filter,
-  pagination), Settings page (admin email, live `/health`, Google OAuth
+  pagination), Settings page (console email, live `/health`, Google OAuth
   configured-or-not read from the real endpoint, rate-limit defaults,
   docs links), per-project Overview (keys with copy + rotate, per-table
   row counts), Secrets page (names only, set/delete via the real
@@ -336,8 +350,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Verified live against the local backend (project/table/SQL/user/file/
   function/secret/policy/key-rotation/audit/WebSocket all exercised,
   including a deny-anon policy actually blocking an anon read with 403).
-- Google OAuth: admin sign-in flow (`/auth/admin/google/url`,
-  `/auth/admin/google/callback`) verifying the Google ID token; 501
+- Google OAuth: console sign-in flow (`/auth/google/url`,
+  `/auth/google/callback`) verifying the Google ID token; 501
   "Google OAuth not configured" when the env vars are unset.
 - Long values: JSON body limit raised from 1 MiB to 10 MiB; project
   slugs up to 80 chars (`slugify()`); dashboard function editor 24
@@ -390,11 +404,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Security
 
 - The backend now refuses to start with a missing, placeholder, or
-  short `ADMIN_JWT_SECRET` (use `openssl rand -hex 32`); local
+  short `FORGE_JWT_SECRET` (use `openssl rand -hex 32`); local
   development may opt in with `ALLOW_INSECURE_DEFAULTS=true`.
-- Seeding an admin account now requires both `ADMIN_EMAIL` and
-  `ADMIN_PASSWORD` (minimum 12 characters). There is no default admin
-  account, so a live site never ships with a publicly known login.
+- Seeding the first console account used to require a seed email and
+  password (minimum 12 characters). Superseded in this release: seeding was
+  removed entirely — the first account now signs up in the console, and
+  there is no privileged account at all.
 - Fixed a config-ordering issue: `.env` is now loaded before the
   backend config is evaluated, so the secret check above actually
   sees the values from `.env`.
@@ -411,7 +426,7 @@ Backend-as-a-Service.
 - Database engine: create tables through the API or dashboard, with
   automatic REST CRUD (filter, sort, pagination, column selection)
   and server-side type validation.
-- Auth: admin signup/login with bcrypt and JWT access + rotating
+- Auth: console signup/login with bcrypt and JWT access + rotating
   refresh tokens; per-project end-user signup/login with project-scoped
   JWTs.
 - Storage: public and private buckets, multipart upload to local disk,
@@ -423,7 +438,7 @@ Backend-as-a-Service.
 - Edge Functions: deploy and invoke JavaScript function bodies in a
   Node `vm` sandbox (5-second timeout), with `fetch` access to the
   project's own database API.
-- Dashboard: React + Vite + Tailwind admin console — login, projects,
+- Dashboard: React + Vite + Tailwind console — login, projects,
   tables and rows, auth test harness, storage, edge functions, and API
   documentation with curl examples.
 - Deployment: Railway configuration (`railway.json`), Render Blueprint

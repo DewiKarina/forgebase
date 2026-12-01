@@ -6,7 +6,7 @@ import { pipeline } from "stream/promises";
 import sharp from "sharp";
 import { pool } from "../db";
 import {
-  requireAdmin,
+  requireConsoleUser,
   requireConsoleProject,
   requireProjectAccess,
   getProjectByRef,
@@ -181,7 +181,7 @@ function parseTransformParams(query: Record<string, unknown>): TransformParams |
 }
 
 export function registerStorageRoutes(app: FastifyInstance): void {
-  // POST /storage/v1/:ref/buckets (admin) {name, public} — create bucket
+  // POST /storage/v1/:ref/buckets (console) {name, public} — create bucket
   app.post("/storage/v1/:ref/buckets", async (req, reply) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -202,7 +202,7 @@ export function registerStorageRoutes(app: FastifyInstance): void {
     return reply.code(201).send(created.rows[0]);
   });
 
-  // GET /storage/v1/:ref/buckets (admin) — list buckets
+  // GET /storage/v1/:ref/buckets (console) — list buckets
   app.get("/storage/v1/:ref/buckets", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
