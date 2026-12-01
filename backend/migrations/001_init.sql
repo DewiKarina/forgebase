@@ -112,6 +112,7 @@ CREATE OR REPLACE FUNCTION forge.notify_change()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   payload jsonb;
+  payload_text text;
 BEGIN
   payload := jsonb_build_object(
     'project', TG_TABLE_SCHEMA,   -- schema name is p_<ref>; app strips the p_ prefix
@@ -120,7 +121,24 @@ BEGIN
     'row',     CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE to_jsonb(NEW) END,
     'old_row', CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE to_jsonb(OLD) END
   );
-  PERFORM pg_notify('forge_changes', payload::text);
+  payload_text := payload::text;
+  -- pg_notify payloads are capped at 8000 bytes. A row with a long text /
+  -- jsonb value would otherwise make every write fail with a 500. Send a
+  -- compact event (row id only) instead — subscribers still learn that a
+  -- change happened and can fetch the row themselves.
+  IF octet_length(payload_text) > 7000 THEN
+    payload_text := jsonb_build_object(
+      'project', TG_TABLE_SCHEMA,
+      'table',   TG_TABLE_NAME,
+      'event',   TG_OP,
+      'row',     CASE WHEN TG_OP = 'DELETE' THEN NULL
+                      ELSE jsonb_build_object('id', to_jsonb(NEW) ->> 'id') END,
+      'old_row', CASE WHEN TG_OP = 'INSERT' THEN NULL
+                      ELSE jsonb_build_object('id', to_jsonb(OLD) ->> 'id') END,
+      'truncated', true
+    )::text;
+  END IF;
+  PERFORM pg_notify('forge_changes', payload_text);
   RETURN COALESCE(NEW, OLD);
 END;
 $$;

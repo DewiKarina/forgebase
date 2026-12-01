@@ -15,7 +15,26 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
   const [filesError, setFilesError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState<unknown>(null);
+  const [deletingFile, setDeletingFile] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  async function deleteFile(name: string) {
+    if (!selected || !apiKey) return;
+    setDeletingFile(name);
+    setFilesError(null);
+    try {
+      await api(`/storage/v1/${ref}/buckets/${selected}/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+        apiKey,
+        admin: false,
+      });
+      await loadFiles();
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Failed to delete file');
+    } finally {
+      setDeletingFile(null);
+    }
+  }
 
   const loadBuckets = useCallback(async () => {
     setLoading(true);
@@ -230,15 +249,23 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
                         >
                           Download
                         </a>
+                        <Button
+                          variant="danger"
+                          disabled={deletingFile === name || !apiKey}
+                          onClick={() => deleteFile(name)}
+                        >
+                          Delete
+                        </Button>
                       </li>
                     );
                   })}
                 </ul>
               )}
               <p className="mt-4 text-xs leading-relaxed text-zinc-500">
-                Note: SPEC v0.1 defines list and download for files, but no delete-file endpoint —
-                so there is no delete button here. Private buckets require the project API key (or a
-                user JWT) on download; the link above works directly for public buckets.
+                Private buckets require the project API key (or a user JWT) on download; the link
+                above works directly for public buckets. Files live on the server disk under
+                STORAGE_DIR — on free hosting tiers that disk is ephemeral (see README, Storage
+                persistence).
               </p>
             </Card>
           </div>

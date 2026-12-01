@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, API_URL } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, Textarea, labelCls } from '../../components/ui';
 
 const HELLO_WORLD = `// Hello-world edge function.
 // The code runs as a function body in the vm sandbox (5s timeout).
@@ -11,21 +11,41 @@ const HELLO_WORLD = `// Hello-world edge function.
 return { message: "Hello, " + (input.name || "world") + "!", at: new Date().toISOString() };
 `;
 
-// SPEC v0.1 defines deploy (POST /functions/v1/:ref) and invoke
-// (POST /functions/v1/:ref/:slug) but NO list-functions endpoint, so
-// deployed functions are tracked only in this session's local list.
+interface DeployedFunction {
+  slug: string;
+  updated_at?: string;
+}
 
 export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: string | null }) {
   const [slug, setSlug] = useState('hello_world');
   const [code, setCode] = useState(HELLO_WORLD);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
-  const [deployed, setDeployed] = useState<string[]>([]);
+  const [deployed, setDeployed] = useState<DeployedFunction[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
   const [invokeSlug, setInvokeSlug] = useState('hello_world');
   const [invokeInput, setInvokeInput] = useState('{"name": "ForgeBase"}');
   const [invoking, setInvoking] = useState(false);
   const [invokeError, setInvokeError] = useState<string | null>(null);
   const [invokeResult, setInvokeResult] = useState<unknown>(null);
+
+  const loadFunctions = useCallback(async () => {
+    setListLoading(true);
+    setListError(null);
+    try {
+      const list = await api<DeployedFunction[]>(`/functions/v1/${ref}`);
+      setDeployed(list);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : 'Failed to list functions');
+    } finally {
+      setListLoading(false);
+    }
+  }, [ref]);
+
+  useEffect(() => {
+    loadFunctions();
+  }, [loadFunctions]);
 
   async function deploy(e: FormEvent) {
     e.preventDefault();
@@ -34,8 +54,8 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
     setDeployError(null);
     try {
       await api(`/functions/v1/${ref}`, { method: 'POST', body: { slug: slug.trim(), code } });
-      setDeployed((d) => (d.includes(slug.trim()) ? d : [...d, slug.trim()]));
       setInvokeSlug(slug.trim());
+      await loadFunctions();
     } catch (err) {
       setDeployError(err instanceof Error ? err.message : 'Deploy failed');
     } finally {
@@ -93,7 +113,7 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
           </div>
           <div>
             <label className={labelCls} htmlFor="fn-code">Code</label>
-            <Textarea id="fn-code" rows={14} value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
+            <Textarea id="fn-code" rows={24} className="resize-y" value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
           </div>
           <div className="flex gap-2">
             <Button type="submit" disabled={deploying || !slug.trim() || !code.trim()}>
@@ -105,30 +125,36 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
           </div>
           <ErrorBox error={deployError} />
         </form>
-        {deployed.length > 0 && (
-          <div className="mt-4">
-            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-400">
-              Deployed this session
-            </h3>
+        <div className="mt-4">
+          <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+            Deployed functions
+          </h3>
+          <ErrorBox error={listError} />
+          {listLoading ? (
+            <Spinner label="Loading functions…" />
+          ) : deployed.length === 0 ? (
+            <p className="text-xs text-zinc-500">No functions deployed yet.</p>
+          ) : (
             <ul className="space-y-1">
-              {deployed.map((s) => (
-                <li key={s}>
+              {deployed.map((f) => (
+                <li key={f.slug}>
                   <button
                     type="button"
                     className="font-mono text-sm text-emerald-300 hover:underline"
-                    onClick={() => setInvokeSlug(s)}
+                    onClick={() => setInvokeSlug(f.slug)}
                   >
-                    {s}
+                    {f.slug}
                   </button>
+                  {f.updated_at && (
+                    <span className="ml-2 text-xs text-zinc-500">
+                      {new Date(f.updated_at).toLocaleString()}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
-            <p className="mt-2 text-xs text-zinc-500">
-              SPEC v0.1 has no list-functions endpoint, so functions deployed in an earlier session
-              are not shown here — invoke them by slug below.
-            </p>
-          </div>
-        )}
+          )}
+        </div>
       </Card>
 
       <div className="space-y-6">

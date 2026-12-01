@@ -1,6 +1,16 @@
 services:
   # ForgeBase web service: Node backend + dashboard served at / by the backend.
   # Free plan: spins down after inactivity (first load is slow), 512 MB RAM.
+  # Persistent storage: storage files live on local disk (STORAGE_DIR) and
+  # are LOST on redeploy on the free plan. For permanent file storage,
+  # attach a persistent disk (paid; free services cannot attach disks):
+  #   disk:
+  #     name: forgebase-storage
+  #     mountPath: /data/storage
+  #     sizeGB: 1
+  # and set STORAGE_DIR=/data/storage on the service. This is not verified
+  # on a live Render disk by the project — it describes the platform
+  # feature, not a tested setup.
   - type: web
     name: forgebase
     runtime: node

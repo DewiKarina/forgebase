@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, COLUMN_TYPES, type TableColumn, type TableDef, type RowsResponse } from '../../lib/api';
-import { Button, Card, ErrorBox, Input, Select, Spinner, labelCls } from '../../components/ui';
+import { Button, Card, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
 
 const EMPTY_COL: TableColumn = { name: '', type: 'text', nullable: true };
+
+interface Policy {
+  id: string;
+  role: 'anon' | 'authenticated';
+  operation: 'select' | 'insert' | 'update' | 'delete';
+  allowed: boolean;
+  filter_column: string | null;
+  filter_value: string | null;
+}
+
+const POLICY_OPERATIONS: Policy['operation'][] = ['select', 'insert', 'update', 'delete'];
 
 function parseValue(raw: string, type: TableColumn['type']): unknown {
   if (raw === '') return null;
@@ -46,6 +57,68 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
   const [inserting, setInserting] = useState(false);
   const [insertError, setInsertError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Row-level security policies for the selected table.
+  const [policies, setPolicies] = useState<Policy[]>([]);
+  const [policiesError, setPoliciesError] = useState<string | null>(null);
+  const [policyRole, setPolicyRole] = useState<'anon' | 'authenticated'>('anon');
+  const [policyOp, setPolicyOp] = useState<Policy['operation']>('select');
+  const [policyAllowed, setPolicyAllowed] = useState(false);
+  const [policyFilterCol, setPolicyFilterCol] = useState('');
+  const [policyFilterVal, setPolicyFilterVal] = useState('');
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
+  const loadPolicies = useCallback(async () => {
+    if (!selected) return;
+    setPoliciesError(null);
+    try {
+      const list = await api<Policy[]>(`/api/v1/${ref}/tables/${selected}/policies`);
+      setPolicies(list);
+    } catch (err) {
+      setPoliciesError(err instanceof Error ? err.message : 'Failed to load policies');
+    }
+  }, [ref, selected]);
+
+  useEffect(() => {
+    if (selected) loadPolicies();
+  }, [selected, loadPolicies]);
+
+  async function savePolicy(e: FormEvent) {
+    e.preventDefault();
+    if (!selected) return;
+    setSavingPolicy(true);
+    setPoliciesError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/policies`, {
+        method: 'POST',
+        body: {
+          role: policyRole,
+          operation: policyOp,
+          allowed: policyAllowed,
+          filter_column: policyFilterCol.trim() || null,
+          filter_value: policyFilterCol.trim() ? policyFilterVal : null,
+        },
+      });
+      setPolicyFilterCol('');
+      setPolicyFilterVal('');
+      await loadPolicies();
+    } catch (err) {
+      setPoliciesError(err instanceof Error ? err.message : 'Failed to save policy');
+    } finally {
+      setSavingPolicy(false);
+    }
+  }
+
+  async function deletePolicy(id: string) {
+    if (!selected) return;
+    setPoliciesError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/policies/${id}`, { method: 'DELETE' });
+      await loadPolicies();
+    } catch (err) {
+      setPoliciesError(err instanceof Error ? err.message : 'Failed to delete policy');
+    }
+  }
 
   const loadTables = useCallback(async () => {
     setLoading(true);
@@ -238,13 +311,14 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                 </div>
               ))}
             </div>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2">
               <Button variant="secondary" onClick={() => setColumns([...columns, { ...EMPTY_COL }])}>
                 + Add column
               </Button>
               <Button type="submit" disabled={creating || !newName.trim()}>
                 {creating ? 'Creating…' : 'Create table'}
               </Button>
+              <span className="text-xs text-zinc-500">{columns.length} column{columns.length === 1 ? '' : 's'} — no limit</span>
             </div>
           </form>
         </Card>
@@ -341,6 +415,65 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
             </Card>
 
             <Card>
+              <h2 className="mb-3 text-sm font-semibold text-zinc-100">Row-level security</h2>
+              <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+                Policies control what the <code className="font-mono">anon</code> key and signed-in
+                end-users (<code className="font-mono">authenticated</code>) may do. No policy =
+                open (anyone with a key can read/write). The project API key and admin JWT always
+                bypass policies. A policy with a filter only allows rows whose column equals the
+                value.
+              </p>
+              <ErrorBox error={policiesError} />
+              {policies.length === 0 ? (
+                <p className="mb-3 text-sm text-zinc-400">No policies — this table is open.</p>
+              ) : (
+                <ul className="mb-3 space-y-1">
+                  {policies.map((p) => (
+                    <li key={p.id} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-zinc-200">
+                        {p.role} · {p.operation} · {p.allowed ? 'allow' : 'deny'}
+                        {p.filter_column ? ` · ${p.filter_column}=${p.filter_value}` : ''}
+                      </span>
+                      <Button variant="danger" onClick={() => deletePolicy(p.id)}>Delete</Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <form onSubmit={savePolicy} className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="policy-role">Role</label>
+                  <Select id="policy-role" value={policyRole} onChange={(e) => setPolicyRole(e.target.value as 'anon' | 'authenticated')}>
+                    <option value="anon">anon</option>
+                    <option value="authenticated">authenticated</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="policy-op">Operation</label>
+                  <Select id="policy-op" value={policyOp} onChange={(e) => setPolicyOp(e.target.value as Policy['operation'])}>
+                    {POLICY_OPERATIONS.map((o) => (
+                      <option key={o} value={o}>{o}</option>
+                    ))}
+                  </Select>
+                </div>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={policyAllowed} onChange={(e) => setPolicyAllowed(e.target.checked)} />
+                  Allow
+                </label>
+                <div>
+                  <label className={labelCls} htmlFor="policy-filter-col">Filter column (optional)</label>
+                  <Input id="policy-filter-col" value={policyFilterCol} onChange={(e) => setPolicyFilterCol(e.target.value)} placeholder="e.g. published" />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="policy-filter-val">Filter value</label>
+                  <Input id="policy-filter-val" value={policyFilterVal} onChange={(e) => setPolicyFilterVal(e.target.value)} placeholder="e.g. true" />
+                </div>
+                <Button type="submit" disabled={savingPolicy}>
+                  {savingPolicy ? 'Saving…' : 'Save policy'}
+                </Button>
+              </form>
+            </Card>
+
+            <Card>
               <h2 className="mb-3 text-sm font-semibold text-zinc-100">Insert row</h2>
               {!apiKey && (
                 <p className="mb-3 text-sm text-amber-300">
@@ -363,12 +496,23 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                         <option value="true">true</option>
                         <option value="false">false</option>
                       </Select>
+                    ) : col.type === 'text' || col.type === 'jsonb' ? (
+                      // Long values need room: a resizable textarea instead of
+                      // a single-line input, so 100 KB text / JSON fits.
+                      <Textarea
+                        id={`row-${col.name}`}
+                        rows={3}
+                        className="resize-y"
+                        value={rowValues[col.name] ?? ''}
+                        onChange={(e) => setRowValues({ ...rowValues, [col.name]: e.target.value })}
+                        placeholder={col.type === 'jsonb' ? '{"key": "value"}' : ''}
+                      />
                     ) : (
                       <Input
                         id={`row-${col.name}`}
                         value={rowValues[col.name] ?? ''}
                         onChange={(e) => setRowValues({ ...rowValues, [col.name]: e.target.value })}
-                        placeholder={col.type === 'jsonb' ? '{"key": "value"}' : col.type === 'timestamp' ? '2026-01-01T00:00:00Z' : ''}
+                        placeholder={col.type === 'timestamp' ? '2026-01-01T00:00:00Z' : ''}
                       />
                     )}
                   </div>

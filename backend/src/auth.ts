@@ -102,30 +102,35 @@ export async function getProjectByApiKey(key: string): Promise<ProjectIdentity |
   return { ref: rows[0].ref, apiKey: rows[0].api_key, jwtSecret: rows[0].jwt_secret };
 }
 
+export type ProjectRole = "service" | "anon" | "authenticated";
+
 /**
  * Project-level auth for the auto REST / storage / functions routes.
  * Accepts, in order:
  *  - `apikey: <key>` header
  *  - `Authorization: Bearer <api key>`
+ *  - `Authorization: Bearer <admin JWT>` (bypasses row-level policies)
  *  - `Authorization: Bearer <end-user JWT>` (signed with the project secret)
  * The returned identity always pins the project; when an api key is used for
  * a different project than the URL ref, it is rejected.
+ * Roles for row-level security: the project API key and the admin JWT are
+ * "service" (bypass policies); the anon key is "anon"; an end-user JWT is
+ * "authenticated".
  */
 export async function requireProjectAccess(
   req: FastifyRequest,
   ref: string,
-): Promise<{ project: ProjectIdentity; user?: EndUserIdentity }> {
+): Promise<{ project: ProjectIdentity; user?: EndUserIdentity; role: ProjectRole }> {
   const project = await getProjectByRef(ref);
   const apiKeyHeader = req.headers["apikey"];
   const auth = req.headers.authorization || "";
 
   if (typeof apiKeyHeader === "string" && apiKeyHeader) {
-    if (apiKeyHeader !== project.apiKey) {
-      // anon key is also accepted for reads; check it too
-      const byKey = await getProjectByApiKey(apiKeyHeader);
-      if (!byKey || byKey.ref !== ref) throw unauthorized("invalid api key");
-    }
-    return { project };
+    if (apiKeyHeader === project.apiKey) return { project, role: "service" };
+    // anon key is also accepted; check it too
+    const byKey = await getProjectByApiKey(apiKeyHeader);
+    if (!byKey || byKey.ref !== ref) throw unauthorized("invalid api key");
+    return { project, role: "anon" };
   }
 
   const m = auth.match(/^Bearer\s+(.+)$/);
@@ -133,9 +138,21 @@ export async function requireProjectAccess(
   const token = m[1];
 
   // API key passed as Bearer?
-  if (token === project.apiKey) return { project };
+  if (token === project.apiKey) return { project, role: "service" };
   const byKey = await getProjectByApiKey(token);
-  if (byKey && byKey.ref === ref) return { project };
+  if (byKey && byKey.ref === ref) {
+    return { project, role: byKey.apiKey === token ? "service" : "anon" };
+  }
+
+  // Admin JWT (signed with the admin secret) bypasses row-level policies.
+  try {
+    const adminPayload = jwt.verify(token, config.adminJwtSecret) as jwt.JwtPayload;
+    if (adminPayload.role === "admin" && adminPayload.sub) {
+      return { project, role: "service" };
+    }
+  } catch {
+    // fall through to end-user JWT
+  }
 
   // End-user JWT (signed with the per-project secret)
   try {
@@ -144,6 +161,7 @@ export async function requireProjectAccess(
       return {
         project,
         user: { projectRef: ref, userId: String(payload.sub), email: String(payload.email || "") },
+        role: "authenticated",
       };
     }
   } catch {

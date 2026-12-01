@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { api, setAdminSession, type AdminAuthResponse, API_URL } from '../lib/api';
 import { Button, Card, ErrorBox, Input, labelCls } from '../components/ui';
 
@@ -8,6 +8,41 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  // Google OAuth callback lands back here with the admin tokens in the
+  // URL fragment (the backend redirects to FRONTEND_URL#admin_token=...).
+  useEffect(() => {
+    const hash = new URLSearchParams(window.location.hash.slice(1));
+    const token = hash.get('admin_token');
+    const refreshToken = hash.get('admin_refresh');
+    const adminEmail = hash.get('admin_email');
+    if (token && adminEmail) {
+      setAdminSession(token, refreshToken ?? undefined, adminEmail);
+      window.location.hash = '';
+      onLoggedIn();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function signInWithGoogle() {
+    setGoogleError(null);
+    setGoogleLoading(true);
+    try {
+      const res = await api<{ url: string }>('/auth/admin/google/url', { admin: false });
+      window.location.href = res.url;
+    } catch (err) {
+      // 501 when Google OAuth is not configured on this server.
+      setGoogleError(
+        err instanceof Error
+          ? err.message
+          : 'Google sign-in is not configured on this server.',
+      );
+    } finally {
+      setGoogleLoading(false);
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -103,6 +138,26 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             {mode === 'signup'
               ? 'Creates the admin account for this ForgeBase instance (POST /auth/admin/signup).'
               : 'Signs in with the admin account (POST /auth/admin/login). The JWT is stored in localStorage and sent as Authorization: Bearer on admin requests.'}
+          </p>
+
+          <div className="my-4 flex items-center gap-3 text-xs text-zinc-500">
+            <span className="h-px flex-1 bg-zinc-800" />
+            or
+            <span className="h-px flex-1 bg-zinc-800" />
+          </div>
+          <Button
+            variant="secondary"
+            className="w-full"
+            disabled={googleLoading}
+            onClick={signInWithGoogle}
+          >
+            {googleLoading ? 'Please wait…' : 'Sign in with Google'}
+          </Button>
+          <ErrorBox error={googleError} />
+          <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+            Google sign-in needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI set
+            on the server (see README, Google OAuth). If they are not set, the button shows a
+            clear "not configured" message instead of a fake login.
           </p>
         </Card>
       </div>

@@ -13,8 +13,11 @@ import {
   OP_SQL,
   ColumnDef,
   ApiError,
+  dbError,
 } from "../util";
 import { broadcast } from "../realtime";
+import { checkPolicy, policyFilterWhere } from "./policies";
+import { logAudit } from "./audit";
 
 const PG_TYPE: Record<string, string> = {
   text: "text",
@@ -26,7 +29,13 @@ const PG_TYPE: Record<string, string> = {
   uuid: "uuid",
 };
 
-async function getTableDef(ref: string, table: string): Promise<ColumnDef[]> {
+const FK_ON_DELETE_SQL: Record<string, string> = {
+  cascade: "CASCADE",
+  "set null": "SET NULL",
+  restrict: "RESTRICT",
+};
+
+export async function getTableDef(ref: string, table: string): Promise<ColumnDef[]> {
   const { rows } = await pool.query(
     "SELECT columns FROM forge.project_tables WHERE project_ref = $1 AND table_name = $2",
     [ref, table],
@@ -35,8 +44,44 @@ async function getTableDef(ref: string, table: string): Promise<ColumnDef[]> {
   return rows[0].columns as ColumnDef[];
 }
 
-function schema(ref: string): string {
+export function projectSchema(ref: string): string {
   return `p_${ref}`;
+}
+
+function schema(ref: string): string {
+  return projectSchema(ref);
+}
+
+/** Build the FOREIGN KEY clause for one column (validated by validateColumns). */
+function fkClause(ref: string, table: string, c: ColumnDef): string {
+  const r = c.references!;
+  return (
+    `CONSTRAINT ${qi(`fk_${table}_${c.name}`)} FOREIGN KEY (${qi(c.name)}) ` +
+    `REFERENCES ${qi(schema(ref))}.${qi(r.table)} (${qi(r.column)}) ` +
+    `ON DELETE ${FK_ON_DELETE_SQL[r.onDelete]}`
+  );
+}
+
+/** Verify every `references` in `columns` points at a real table + column. */
+async function validateReferences(
+  ref: string,
+  columns: ColumnDef[],
+): Promise<void> {
+  for (const c of columns) {
+    if (!c.references) continue;
+    const targetCols = await getTableDef(ref, c.references.table).catch(() => {
+      throw badRequest(`references table not found: ${c.references!.table}`);
+    });
+    const ok =
+      c.references.column === "id" ||
+      c.references.column === "created_at" ||
+      targetCols.some((tc) => tc.name === c.references!.column);
+    if (!ok) {
+      throw badRequest(
+        `references column not found: ${c.references.table}.${c.references.column}`,
+      );
+    }
+  }
 }
 
 /** Accept admin JWT OR project api key for read-only meta routes. */
@@ -54,24 +99,32 @@ async function requireAdminOrProject(req: Parameters<typeof requireProjectAccess
 }
 
 export function registerTableRoutes(app: FastifyInstance): void {
-  // POST /api/v1/:ref/tables (admin) {name, columns:[{name,type,nullable}]} -> {table}
+  // POST /api/v1/:ref/tables (admin) {name, columns:[{name,type,nullable,references?}]} -> {table}
+  // A column may declare references: {table, column, onDelete} to create a
+  // foreign key inside this project (cross-project FKs are not supported).
   app.post("/api/v1/:ref/tables", async (req, reply) => {
-    requireAdmin(req);
+    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
     await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.name)) throw badRequest("invalid table name (only [a-z0-9_])");
     const table = body.name as string;
     const columns = validateColumns(body.columns);
+    await validateReferences(ref, columns);
 
     const colSql = columns
       .map((c) => `${qi(c.name)} ${PG_TYPE[c.type]}${c.nullable === false ? " NOT NULL" : ""}`)
+      .join(", ");
+    const fkSql = columns
+      .filter((c) => c.references)
+      .map((c) => fkClause(ref, table, c))
       .join(", ");
     const createSql =
       `CREATE TABLE ${qi(schema(ref))}.${qi(table)} (` +
       `id uuid PRIMARY KEY DEFAULT gen_random_uuid(), ` +
       `created_at timestamptz NOT NULL DEFAULT now()` +
       (colSql ? `, ${colSql}` : "") +
+      (fkSql ? `, ${fkSql}` : "") +
       `)`;
     const triggerSql =
       `CREATE TRIGGER ${qi(`fb_notify_${table}`)} ` +
@@ -99,10 +152,11 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } catch (err) {
       await client.query("ROLLBACK").catch(() => undefined);
       if (err instanceof ApiError) throw err;
-      throw badRequest(`could not create table: ${(err as Error).message}`);
+      throw dbError(err);
     } finally {
       client.release();
     }
+    await logAudit(admin.email, "table.create", ref, { table, columns: columns.map((c) => c.name) });
     return reply.code(201).send({ table: { name: table, columns } });
   });
 
@@ -120,16 +174,110 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/:ref/tables/:table/schema (admin) — drop the whole table.
   // (DELETE on the bare path is row deletion per the SPEC contract.)
+  // Dropping a table also removes its row-level policies and its
+  // table-scoped secrets, so nothing dangles after the drop.
   app.delete("/api/v1/:ref/tables/:table/schema", async (req, reply) => {
-    requireAdmin(req);
+    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     await getTableDef(ref, table);
-    await pool.query(`DROP TABLE ${qi(schema(ref))}.${qi(table)}`);
+    try {
+      await pool.query(`DROP TABLE ${qi(schema(ref))}.${qi(table)}`);
+    } catch (err) {
+      throw dbError(err);
+    }
     await pool.query(
       "DELETE FROM forge.project_tables WHERE project_ref = $1 AND table_name = $2",
       [ref, table],
     );
+    await pool.query(
+      "DELETE FROM forge.table_policies WHERE project_ref = $1 AND table_name = $2",
+      [ref, table],
+    );
+    await pool.query(
+      "DELETE FROM forge.project_secrets WHERE project_ref = $1 AND table_name = $2",
+      [ref, table],
+    );
+    await logAudit(admin.email, "table.drop", ref, { table });
+    return reply.code(204).send();
+  });
+
+  // POST /api/v1/:ref/tables/:table/columns (admin) — add a column.
+  // Body: {name, type, nullable?, references?}. Metadata in
+  // forge.project_tables is updated in the same transaction as the
+  // ALTER TABLE, so the registry never disagrees with the real schema.
+  app.post("/api/v1/:ref/tables/:table/columns", async (req, reply) => {
+    const admin = requireAdmin(req);
+    const { ref, table } = req.params as { ref: string; table: string };
+    if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const existing = await getTableDef(ref, table);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const columns = validateColumns([body]);
+    const col = columns[0];
+    if (existing.some((c) => c.name === col.name))
+      throw conflict(`column already exists: ${col.name}`);
+    if (col.references) await validateReferences(ref, [col]);
+    // A foreign key cannot be declared inline in ADD COLUMN, so the
+    // column is added first and the constraint in a second step, in the
+    // same transaction.
+    const addColSql =
+      `ALTER TABLE ${qi(schema(ref))}.${qi(table)} ADD COLUMN ${qi(col.name)} ` +
+      `${PG_TYPE[col.type]}${col.nullable === false ? " NOT NULL" : ""}`;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(addColSql);
+      if (col.references) {
+        await client.query(
+          `ALTER TABLE ${qi(schema(ref))}.${qi(table)} ADD ${fkClause(ref, table, col)}`,
+        );
+      }
+      const updated = [...existing, col];
+      await client.query(
+        "UPDATE forge.project_tables SET columns = $1 WHERE project_ref = $2 AND table_name = $3",
+        [JSON.stringify(updated), ref, table],
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (err instanceof ApiError) throw err;
+      throw dbError(err);
+    } finally {
+      client.release();
+    }
+    await logAudit(admin.email, "table.column_add", ref, { table, column: col.name });
+    return reply.code(201).send({ column: col });
+  });
+
+  // DELETE /api/v1/:ref/tables/:table/columns/:column (admin) — drop a column.
+  app.delete("/api/v1/:ref/tables/:table/columns/:column", async (req, reply) => {
+    const admin = requireAdmin(req);
+    const { ref, table, column } = req.params as { ref: string; table: string; column: string };
+    if (!isValidIdent(table) || !isValidIdent(column)) throw badRequest("invalid name");
+    if (column === "id" || column === "created_at")
+      throw badRequest(`column is reserved and cannot be dropped: ${column}`);
+    const existing = await getTableDef(ref, table);
+    if (!existing.some((c) => c.name === column)) throw notFound(`column not found: ${column}`);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `ALTER TABLE ${qi(schema(ref))}.${qi(table)} DROP COLUMN ${qi(column)}`,
+      );
+      const updated = existing.filter((c) => c.name !== column);
+      await client.query(
+        "UPDATE forge.project_tables SET columns = $1 WHERE project_ref = $2 AND table_name = $3",
+        [JSON.stringify(updated), ref, table],
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (err instanceof ApiError) throw err;
+      throw dbError(err);
+    } finally {
+      client.release();
+    }
+    await logAudit(admin.email, "table.column_drop", ref, { table, column });
     return reply.code(204).send();
   });
 
@@ -138,7 +286,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/tables/:table?limit&offset&order&select&<col>=eq.<val>
   app.get("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    await requireProjectAccess(req, ref);
+    const { role } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const q = req.query as Record<string, string | string[] | undefined>;
@@ -181,6 +329,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
       params.push(value);
       where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
     }
+    // Row-level policy filter (anon/authenticated only; service bypasses).
+    const policyWhere = await policyFilterWhere(ref, table, role, "select", params);
+    if (policyWhere) where.push(policyWhere);
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const tbl = `${qi(schema(ref))}.${qi(table)}`;
 
@@ -195,10 +346,11 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // POST /api/v1/:ref/tables/:table (api key) -> row
   app.post("/api/v1/:ref/tables/:table", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    await requireProjectAccess(req, ref);
+    const { role } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
+    await checkPolicy(ref, table, role, "insert", body);
     const byName = new Map(cols.map((c) => [c.name, c]));
     const names: string[] = [];
     const values: unknown[] = [];
@@ -217,7 +369,12 @@ export function registerTableRoutes(app: FastifyInstance): void {
       names.length > 0
         ? `INSERT INTO ${qi(schema(ref))}.${qi(table)} (${names.map(qi).join(", ")}) VALUES (${placeholders}) RETURNING *`
         : `INSERT INTO ${qi(schema(ref))}.${qi(table)} DEFAULT VALUES RETURNING *`;
-    const { rows } = await pool.query(sql, values);
+    let rows: Record<string, unknown>[];
+    try {
+      rows = (await pool.query(sql, values)).rows;
+    } catch (err) {
+      throw dbError(err);
+    }
     const row = rows[0];
     broadcast({ project: ref, table, event: "INSERT", row }); // fallback emit
     return reply.code(201).send(row);
@@ -226,7 +383,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // PATCH /api/v1/:ref/tables/:table?id=eq.<id> (api key) -> updated rows
   app.patch("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    await requireProjectAccess(req, ref);
+    const { role } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -241,8 +398,24 @@ export function registerTableRoutes(app: FastifyInstance): void {
     }
     if (sets.length === 0) throw badRequest("no fields to update");
     const where = buildWhere(req.query as Record<string, string | undefined>, cols, params);
+    // Row-level policy: every row about to be updated must pass the filter.
+    // Build the WHERE clause a second time with a fresh params array for
+    // this SELECT — the UPDATE's placeholders count the SET values first,
+    // and Postgres rejects parameters the SELECT does not reference.
+    const checkParams: unknown[] = [];
+    const checkWhere = buildWhere(req.query as Record<string, string | undefined>, cols, checkParams);
+    const target = await pool.query(
+      `SELECT * FROM ${qi(schema(ref))}.${qi(table)} ${checkWhere.sql}`,
+      checkWhere.params,
+    );
+    for (const row of target.rows) await checkPolicy(ref, table, role, "update", row);
     const sql = `UPDATE ${qi(schema(ref))}.${qi(table)} SET ${sets.join(", ")} ${where.sql} RETURNING *`;
-    const { rows } = await pool.query(sql, where.params);
+    let rows: Record<string, unknown>[];
+    try {
+      rows = (await pool.query(sql, where.params)).rows;
+    } catch (err) {
+      throw dbError(err);
+    }
     for (const row of rows) broadcast({ project: ref, table, event: "UPDATE", row });
     return rows;
   });
@@ -250,21 +423,32 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // DELETE /api/v1/:ref/tables/:table?id=eq.<id> (api key)
   app.delete("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    await requireProjectAccess(req, ref);
+    const { role } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const params: unknown[] = [];
     const where = buildWhere(req.query as Record<string, string | undefined>, cols, params);
     if (!where.sql) throw badRequest("DELETE requires a filter, e.g. ?id=eq.<id>");
+    // Row-level policy: every row about to be deleted must pass the filter.
+    const target = await pool.query(
+      `SELECT * FROM ${qi(schema(ref))}.${qi(table)} ${where.sql}`,
+      where.params,
+    );
+    for (const row of target.rows) await checkPolicy(ref, table, role, "delete", row);
     const sql = `DELETE FROM ${qi(schema(ref))}.${qi(table)} ${where.sql} RETURNING *`;
-    const { rows } = await pool.query(sql, where.params);
+    let rows: Record<string, unknown>[];
+    try {
+      rows = (await pool.query(sql, where.params)).rows;
+    } catch (err) {
+      throw dbError(err);
+    }
     for (const row of rows)
       broadcast({ project: ref, table, event: "DELETE", row: null, old_row: row });
     return { deleted: rows.length };
   });
 }
 
-function buildWhere(
+export function buildWhere(
   q: Record<string, string | string[] | undefined>,
   cols: ColumnDef[],
   params: unknown[],

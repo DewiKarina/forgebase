@@ -13,15 +13,23 @@ backend built and running on port 3000.
 ```bash
 cd backend
 npm run build
-npm start            # in one terminal; serves http://localhost:3000
-./test-e2e.sh        # in another terminal
+RATE_LIMIT_GLOBAL=10000 npm start   # in one terminal; serves http://localhost:3000
+./test-e2e.sh                       # in another terminal
 ```
+
+The suite makes ~200 requests in under a minute, so the backend is
+started with a raised global rate limit (`RATE_LIMIT_GLOBAL=10000`)
+for the test run — the default 300 would throttle the suite itself.
+The auth limit stays at its default 100 and is verified by step 43.
+If the suite is re-run immediately after a previous run, step 0b
+waits out the 60-second auth window left over from step 43 before
+starting (a bad-login probe returns 401 once the window is clear).
 
 The script creates its own admin account and test project, runs the
 checks below, and deletes the test project when it finishes. A passing
 run prints `E2E DONE` at the end.
 
-## What the 30 checks cover
+## What the 53 checks cover
 
 | Steps | Coverage |
 |-------|----------|
@@ -32,7 +40,24 @@ run prints `E2E DONE` at the end.
 | 20–25 | Public and private storage buckets; file upload and download; listing; a private file returns 401 without a key and 200 with one |
 | 26–28 | Edge function deploy and invoke; a function calling the project's own database API via `fetch` |
 | 29 | Realtime: a WebSocket client subscribes to a table, a row is inserted via REST, and the client receives the `INSERT` change event |
-| 30 | Cleanup: the test project is deleted and the project list is empty again |
+| — | (No step 30: the old step 30 was the cleanup, renumbered to 53 when the new steps were inserted.) |
+| 31–35 | SQL editor: `SELECT` works, write without `allowWrite` is 400, write with `allowWrite` updates rows, multiple statements are 400, write to the internal `forge` schema is 400 |
+| 36 | Google OAuth URL returns 501 when unconfigured (never a fake login) |
+| 37–38 | RLS: anon select denied 403 after a deny policy (api key and end-user JWT still work); authenticated insert denied 403, then allowed after the policy is removed |
+| 39 | API keys: `GET /projects/:ref/keys`, rotate, old key is 401, new key works |
+| 40 | End-user list (paginated) + delete user, count goes to 0 |
+| 41 | Functions list shows the deployed functions |
+| 42 | Storage: delete uploaded file, then the file list is empty |
+| 43 | Rate limit: 105 rapid bad logins produce at least one 429 |
+| 45 | ALTER TABLE: add a column (metadata shows it), duplicate add is 409, drop it (metadata loses it), dropping `id` is 400 |
+| 46 | jsonb: plain string insert is 400 (not 500); JSON-encoded string and object inserts work |
+| 47 | Empty body with `Content-Type: application/json` on GET and DELETE returns 200, not 500 |
+| 48 | Server secrets: set a CMS-style upper-case key, list shows the key name only (the script fails if the value leaks), an edge function reads it via `ctx.secrets`, then delete it |
+| 49 | Foreign keys: table with a bad reference is 400; child insert with a non-existent parent is 400; delete parent cascades to children; dropping the parent table (after dropping the child table) also removes its policies and table-scoped secrets |
+| 50 | Batch: two inserts in one transaction commit; a batch with one bad operation returns 400 and rolls back (wallet count unchanged) |
+| 51 | Audit log: admin writes recorded (actions listed), pagination works, project filter works, api-key access is 401 |
+| 52 | Long code / many columns (Python): a 25-column table, a 100,000-character text value, and an edge function with ~50 KB of code (50,048 bytes) all round-trip exactly; the script asserts the numbers and fails the suite otherwise |
+| 53 | Cleanup: the test project is deleted and the project list is empty again |
 
 ## Files
 
@@ -42,6 +67,8 @@ run prints `E2E DONE` at the end.
 
 ## Expected result
 
-All 30 steps pass. The negative checks (steps 4, 8, 11, and the
-unauthenticated private download in step 25) are expected to return
-`400`/`401` — those responses are the correct behaviour, not failures.
+All 53 steps pass. The negative checks (steps 4, 8, 11, the
+unauthenticated private download in step 25, steps 32/34/35, the 403s
+in steps 37–38, the 401s in steps 39/51, the 400s in steps 45–46/49–50)
+are expected to return `400`/`401`/`403` — those responses are the
+correct behaviour, not failures.

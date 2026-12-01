@@ -15,6 +15,7 @@ backups/
 
 # Local scratch (tunnel binaries, logs)
 *.log
+*.pid
 
 # OS / editor
 .DS_Store

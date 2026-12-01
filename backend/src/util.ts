@@ -11,6 +11,12 @@ export function isValidIdent(name: unknown): name is string {
   return typeof name === "string" && IDENT_RE.test(name) && name.length <= 63;
 }
 
+/** Loose identifiers (secret keys, e.g. SITE_X_URL): letters of either
+ * case, digits, underscore. */
+export function isValidIdentLoose(name: unknown): name is string {
+  return typeof name === "string" && IDENT_RE_LOOSE.test(name) && name.length <= 63;
+}
+
 export function isValidRef(name: unknown): name is string {
   return typeof name === "string" && REF_RE.test(name) && name.length <= 63;
 }
@@ -30,8 +36,26 @@ export function slugify(name: string): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, 80);
   return slug || "project";
+}
+
+/** Map a Postgres error to a client error instead of a 500.
+ * Known constraint/input errors become 400 with the database message;
+ * anything else is rethrown. */
+export function dbError(err: unknown): unknown {
+  const code = (err as { code?: string }).code;
+  const message = (err as Error).message || "database error";
+  if (code === "23502") return badRequest(`missing required value: ${message}`);
+  if (code === "23503") return badRequest(`foreign key violation: ${message}`);
+  if (code === "23505") return badRequest(`duplicate value: ${message}`);
+  if (code === "2BP01")
+    return badRequest(`cannot drop: other tables depend on it — drop the dependent tables first: ${message}`);
+  if (code === "22P02" || code === "22P03" || code === "42883" || code === "42703") {
+    return badRequest(`invalid value: ${message}`);
+  }
+  if (code === "42P01") return badRequest(`referenced table does not exist: ${message}`);
+  return err;
 }
 
 export class ApiError extends Error {
@@ -66,12 +90,21 @@ export const COLUMN_TYPES = [
 ] as const;
 export type ColumnType = (typeof COLUMN_TYPES)[number];
 
+export interface ForeignKeyRef {
+  table: string;
+  column: string;
+  onDelete: "cascade" | "set null" | "restrict";
+}
+
 export interface ColumnDef {
   name: string;
   type: ColumnType;
   nullable?: boolean;
   primary?: boolean;
+  references?: ForeignKeyRef;
 }
+
+const FK_ON_DELETE = ["cascade", "set null", "restrict"] as const;
 
 export function validateColumns(input: unknown): ColumnDef[] {
   if (!Array.isArray(input)) throw badRequest("columns must be an array");
@@ -88,11 +121,28 @@ export function validateColumns(input: unknown): ColumnDef[] {
       throw badRequest(`invalid column type: ${String(type)}`);
     if (seen.has(name)) throw badRequest(`duplicate column: ${name}`);
     seen.add(name);
+    let references: ForeignKeyRef | undefined;
+    if (c.references !== undefined && c.references !== null) {
+      const r = c.references as Record<string, unknown>;
+      if (typeof r !== "object") throw badRequest(`invalid references for column ${name}`);
+      if (!isValidIdent(r.table) || !isValidIdent(r.column))
+        throw badRequest(`invalid references for column ${name}`);
+      if (typeof r.onDelete !== "string" || !(FK_ON_DELETE as readonly string[]).includes(r.onDelete))
+        throw badRequest(`references.onDelete must be cascade, set null or restrict`);
+      if (r.onDelete === "set null" && c.nullable === false)
+        throw badRequest(`column ${name} must be nullable for ON DELETE SET NULL`);
+      references = {
+        table: r.table as string,
+        column: r.column as string,
+        onDelete: r.onDelete as ForeignKeyRef["onDelete"],
+      };
+    }
     cols.push({
       name,
       type: type as ColumnType,
       nullable: c.nullable !== false,
       primary: c.primary === true,
+      references,
     });
   }
   return cols;
@@ -126,8 +176,24 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
         throw badRequest(`column ${col.name} must be a timestamp`);
       return d.toISOString();
     }
-    case "jsonb":
-      return value; // any JSON value
+    case "jsonb": {
+      // A bare string is not valid JSON input for a jsonb column: the
+      // Postgres driver would send it unquoted and Postgres rejects it
+      // with a server error. Fail fast with a clear 400 instead of a 500.
+      // A string that itself parses as JSON (e.g. '"TEST SITE"') is
+      // accepted and stored as that JSON value.
+      if (typeof value === "string") {
+        try {
+          return JSON.parse(value);
+        } catch {
+          throw badRequest(
+            `column ${col.name} must be valid JSON — a plain string is not valid JSON; ` +
+              `send an object, array, number, boolean or null, or a JSON-encoded string`,
+          );
+        }
+      }
+      return value; // object, array, number, boolean, null
+    }
     case "uuid":
       if (
         typeof value !== "string" ||

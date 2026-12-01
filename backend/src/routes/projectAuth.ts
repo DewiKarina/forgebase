@@ -9,6 +9,11 @@ import {
   requireAdmin,
 } from "../auth";
 import { badRequest, ApiError } from "../util";
+import { config } from "../env";
+import { logAudit } from "./audit";
+
+/** Requests/minute allowed on auth routes (0 in env = effectively off). */
+const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
 
 function isEmail(s: unknown): s is string {
   return typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
@@ -16,7 +21,7 @@ function isEmail(s: unknown): s is string {
 
 export function registerProjectAuthRoutes(app: FastifyInstance): void {
   // POST /auth/:ref/signup {email,password} -> {user, token} (end-user JWT)
-  app.post("/auth/:ref/signup", async (req, reply) => {
+  app.post("/auth/:ref/signup", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const project = await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -42,7 +47,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
   });
 
   // POST /auth/:ref/login {email,password} -> {user, token}
-  app.post("/auth/:ref/login", async (req, reply) => {
+  app.post("/auth/:ref/login", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const project = await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -72,15 +77,39 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
     return { user: rows[0] };
   });
 
-  // GET /auth/:ref/users (admin) -> end-user list for the dashboard
+  // GET /auth/:ref/users (admin) -> paginated end-user list, no password hashes
   app.get("/auth/:ref/users", async (req) => {
     const { ref } = req.params as { ref: string };
     requireAdmin(req);
     await getProjectByRef(ref);
-    const { rows } = await pool.query(
-      "SELECT id, email, created_at FROM forge.users WHERE project_ref = $1 ORDER BY created_at DESC",
+    const q = req.query as Record<string, string | undefined>;
+    const limitRaw = Number(q.limit ?? 20);
+    const offsetRaw = Number(q.offset ?? 0);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 0), 100) : 20;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+    const countRes = await pool.query(
+      "SELECT count(*)::int AS c FROM forge.users WHERE project_ref = $1",
       [ref],
     );
-    return rows;
+    const { rows } = await pool.query(
+      `SELECT id, email, created_at FROM forge.users
+        WHERE project_ref = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
+      [ref, limit, offset],
+    );
+    return { data: rows, count: countRes.rows[0].c, limit, offset };
+  });
+
+  // DELETE /auth/:ref/users/:id (admin) — remove an end user
+  app.delete("/auth/:ref/users/:id", async (req, reply) => {
+    const { ref, id } = req.params as { ref: string; id: string };
+    const admin = requireAdmin(req);
+    await getProjectByRef(ref);
+    const { rows } = await pool.query(
+      "DELETE FROM forge.users WHERE id = $1 AND project_ref = $2 RETURNING id",
+      [id, ref],
+    );
+    if (rows.length === 0) throw new ApiError(404, "user not found");
+    await logAudit(admin.email, "user.delete", ref, { user_id: id });
+    return reply.code(204).send();
   });
 }

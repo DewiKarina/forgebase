@@ -6,14 +6,16 @@ import AuthTab from './AuthTab';
 import StorageTab from './StorageTab';
 import FunctionsTab from './FunctionsTab';
 import ApiDocsTab from './ApiDocsTab';
+import SqlTab from './SqlTab';
 
-type Tab = 'tables' | 'auth' | 'storage' | 'functions' | 'api';
+type Tab = 'tables' | 'auth' | 'storage' | 'functions' | 'api' | 'sql';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'tables', label: 'Tables' },
   { id: 'auth', label: 'Auth' },
   { id: 'storage', label: 'Storage' },
   { id: 'functions', label: 'Edge Functions' },
+  { id: 'sql', label: 'SQL Editor' },
   { id: 'api', label: 'API Docs' },
 ];
 
@@ -78,6 +80,7 @@ export default function ProjectDetail({
       {tab === 'auth' && <AuthTab ref={project.ref} />}
       {tab === 'storage' && <StorageTab ref={project.ref} apiKey={apiKey} />}
       {tab === 'functions' && <FunctionsTab ref={project.ref} apiKey={apiKey} />}
+      {tab === 'sql' && <SqlTab ref={project.ref} />}
       {tab === 'api' && (
         <ApiDocsTab
           project={project}

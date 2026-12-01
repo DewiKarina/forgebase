@@ -49,6 +49,28 @@ Caddy issues a Let's Encrypt certificate automatically once DNS points
 at the server. Alternative without Caddy: `deploy/nginx.conf` (TLS
 certificates must be provisioned separately, for example with certbot).
 
+## Persistent storage
+
+Storage files live on local disk (`STORAGE_DIR`, default
+`data/storage/` under the repo). That disk is **ephemeral on free
+hosted tiers**: Railway redeploys and Render free web services wipe
+it, so uploaded files are lost on redeploy. For permanent file
+storage, mount persistent disk at the storage path and set
+`STORAGE_DIR` to that mount:
+
+- **Railway** — in the service settings, add a Volume, mount it (for
+  example at `/data/storage`), and set `STORAGE_DIR=/data/storage`.
+  Volumes are a paid feature on some plans; check the current Railway
+  pricing before promising persistence. This is not verified on a
+  live Railway volume by the project.
+- **Render** — attach a persistent disk to the web service (see the
+  commented example in `render.yaml`: `mountPath: /data/storage`,
+  `sizeGB: 1`) and set `STORAGE_DIR=/data/storage`. Free services
+  cannot attach disks.
+- **VPS** — the disk is yours; `STORAGE_DIR` persists across restarts
+  and is included in `scripts/backup.sh` (`pg_dump` + archive of
+  `data/storage/`).
+
 ## Backup
 
 ```bash

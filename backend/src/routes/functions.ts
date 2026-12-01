@@ -4,6 +4,7 @@ import { pool } from "../db";
 import { requireAdmin, requireProjectAccess, getProjectByRef } from "../auth";
 import { badRequest, notFound, isValidIdent } from "../util";
 import { config } from "../env";
+import { getProjectSecrets } from "./secrets";
 
 const FN_TIMEOUT_MS = 5000;
 
@@ -12,6 +13,9 @@ const FN_TIMEOUT_MS = 5000;
  * The code is the body of `async (input, ctx) => { ... }` — it may use
  * `return` to produce the result, `console` for logs, and `fetch` to call
  * the project's own DB API only. No `require`, no other network.
+ * ctx.secrets holds the project's server secrets (read server-side from
+ * forge.project_secrets) so edge functions can use per-site credentials
+ * without the values ever travelling over HTTP.
  */
 async function runFunction(
   ref: string,
@@ -32,7 +36,7 @@ async function runFunction(
     return fetch(target, { ...init, headers });
   };
 
-  const ctx = { project: ref, baseUrl };
+  const ctx = { project: ref, baseUrl, secrets: await getProjectSecrets(ref) };
   const sandbox: Record<string, unknown> = {
     console,
     fetch: sandboxFetch,

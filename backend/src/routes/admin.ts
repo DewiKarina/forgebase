@@ -20,6 +20,10 @@ import {
 import * as fs from "fs";
 import * as path from "path";
 import { config } from "../env";
+import { logAudit } from "./audit";
+
+/** Requests/minute allowed on auth routes (0 in env = effectively off). */
+const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
 
 function isEmail(s: unknown): s is string {
   return typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
@@ -27,7 +31,7 @@ function isEmail(s: unknown): s is string {
 
 export function registerAdminRoutes(app: FastifyInstance): void {
   // POST /auth/admin/signup {email,password} -> {token, refreshToken, user}
-  app.post("/auth/admin/signup", async (req, reply) => {
+  app.post("/auth/admin/signup", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isEmail(body.email)) throw badRequest("valid email required");
     if (typeof body.password !== "string" || body.password.length < 8)
@@ -50,7 +54,7 @@ export function registerAdminRoutes(app: FastifyInstance): void {
   });
 
   // POST /auth/admin/login {email,password} -> same shape
-  app.post("/auth/admin/login", async (req, reply) => {
+  app.post("/auth/admin/login", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isEmail(body.email) || typeof body.password !== "string")
       throw badRequest("email and password required");
@@ -72,7 +76,7 @@ export function registerAdminRoutes(app: FastifyInstance): void {
   });
 
   // POST /auth/refresh {refreshToken} -> {token}
-  app.post("/auth/refresh", async (req, reply) => {
+  app.post("/auth/refresh", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>;
     if (typeof body.refreshToken !== "string") throw badRequest("refreshToken required");
     const { token } = await rotateRefreshToken(body.refreshToken);
@@ -87,7 +91,10 @@ export function registerProjectRoutes(app: FastifyInstance): void {
     const body = (req.body || {}) as Record<string, unknown>;
     if (typeof body.name !== "string" || !body.name.trim())
       throw badRequest("name required");
-    const baseRef = slugify(body.name);
+    // slugify() allows up to 80 chars, but Postgres identifiers are capped
+    // at 63 bytes and the project schema is named p_<ref>, so the ref
+    // itself is capped at 61 characters.
+    const baseRef = slugify(body.name).slice(0, 61).replace(/-+$/, "");
     if (!isValidRef(baseRef)) throw badRequest("name must produce a valid slug");
     let ref = baseRef;
     let n = 2;
@@ -155,6 +162,41 @@ export function registerProjectRoutes(app: FastifyInstance): void {
       anonKey: p.anon_key,
       created_at: p.created_at,
     };
+  });
+
+  // GET /projects/:ref/keys (admin) -> {apiKey, anonKey}
+  // Keys are retrievable by the owning admin (unlike v0.1, where they
+  // were shown only once at creation).
+  app.get("/projects/:ref/keys", async (req) => {
+    const admin = requireAdmin(req);
+    const { ref } = req.params as { ref: string };
+    const { rows } = await pool.query(
+      "SELECT api_key, anon_key FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2",
+      [ref, admin.id],
+    );
+    if (rows.length === 0) throw notFound("project not found");
+    return { apiKey: rows[0].api_key, anonKey: rows[0].anon_key };
+  });
+
+  // POST /projects/:ref/keys/rotate (admin) -> {apiKey, anonKey}
+  // Regenerates both keys AND the per-project JWT secret. Old keys and
+  // old end-user JWTs stop working immediately.
+  app.post("/projects/:ref/keys/rotate", async (req, reply) => {
+    const admin = requireAdmin(req);
+    const { ref } = req.params as { ref: string };
+    const apiKey = randomKey("fbk_");
+    const anonKey = randomKey("fba_");
+    const jwtSecret = randomKey("fbs_", 32);
+    const { rows } = await pool.query(
+      `UPDATE forge.projects
+          SET api_key = $1, anon_key = $2, jwt_secret = $3
+        WHERE ref = $4 AND owner_admin_id = $5
+        RETURNING ref`,
+      [apiKey, anonKey, jwtSecret, ref, admin.id],
+    );
+    if (rows.length === 0) throw notFound("project not found");
+    await logAudit(admin.email, "key.rotate", ref, {});
+    return reply.send({ apiKey, anonKey });
   });
 
   // DELETE /projects/:ref (admin)

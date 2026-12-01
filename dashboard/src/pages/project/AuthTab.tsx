@@ -1,10 +1,12 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, API_URL } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
 
-// SPEC v0.1 defines NO admin endpoint to list end-users of a project
-// (no GET /auth/:ref/users). So this tab provides the flows the SPEC does
-// define: end-user signup / login / me, as a live test harness.
+interface EndUserRow {
+  id: string;
+  email: string;
+  created_at?: string;
+}
 
 export default function AuthTab({ ref }: { ref: string }) {
   const [email, setEmail] = useState('');
@@ -14,6 +16,46 @@ export default function AuthTab({ ref }: { ref: string }) {
   const [userToken, setUserToken] = useState<string | null>(null);
   const [me, setMe] = useState<unknown>(null);
   const [lastResult, setLastResult] = useState<unknown>(null);
+
+  // Admin end-user list (paginated).
+  const [users, setUsers] = useState<EndUserRow[]>([]);
+  const [usersCount, setUsersCount] = useState(0);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersError, setUsersError] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+
+  const loadUsers = useCallback(async () => {
+    setUsersLoading(true);
+    setUsersError(null);
+    try {
+      const res = await api<{ data: EndUserRow[]; count: number }>(
+        `/auth/${ref}/users?limit=20&offset=0`,
+      );
+      setUsers(res.data ?? []);
+      setUsersCount(res.count ?? 0);
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Failed to load users');
+    } finally {
+      setUsersLoading(false);
+    }
+  }, [ref]);
+
+  useEffect(() => {
+    loadUsers();
+  }, [loadUsers]);
+
+  async function deleteUser(id: string) {
+    setDeletingUserId(id);
+    setUsersError(null);
+    try {
+      await api(`/auth/${ref}/users/${id}`, { method: 'DELETE' });
+      await loadUsers();
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Failed to delete user');
+    } finally {
+      setDeletingUserId(null);
+    }
+  }
 
   async function submit(e: FormEvent, mode: 'signup' | 'login') {
     e.preventDefault();
@@ -28,6 +70,7 @@ export default function AuthTab({ ref }: { ref: string }) {
       });
       setUserToken(res.token);
       setLastResult(res.user);
+      await loadUsers();
     } catch (err) {
       setError(err instanceof Error ? err.message : `${mode} failed`);
     } finally {
@@ -102,12 +145,43 @@ export default function AuthTab({ ref }: { ref: string }) {
 
       <div className="space-y-6">
         <Card>
-          <h2 className="mb-2 text-sm font-semibold text-zinc-100">Users list</h2>
-          <p className="text-sm leading-relaxed text-zinc-400">
-            SPEC v0.1 has <strong className="text-zinc-200">no admin endpoint to list end-users</strong>{' '}
-            of a project (there is no <code className="font-mono text-xs">GET /auth/:ref/users</code> in
-            the contract). This tab therefore cannot show a user table yet. If the backend adds such
-            an endpoint, this tab is where the list belongs.
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Users <span className="ml-1 text-xs font-normal text-zinc-500">{usersCount} total</span>
+            </h2>
+            <Button variant="secondary" onClick={loadUsers} disabled={usersLoading}>
+              Refresh
+            </Button>
+          </div>
+          <ErrorBox error={usersError} />
+          {usersLoading ? (
+            <Spinner label="Loading users…" />
+          ) : users.length === 0 ? (
+            <p className="text-sm text-zinc-400">No end-users yet in this project.</p>
+          ) : (
+            <ul className="divide-y divide-zinc-800">
+              {users.map((u) => (
+                <li key={u.id} className="flex items-center justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <p className="truncate font-mono text-sm text-zinc-200">{u.email}</p>
+                    <p className="text-xs text-zinc-500">
+                      {u.created_at ? new Date(u.created_at).toLocaleString() : u.id}
+                    </p>
+                  </div>
+                  <Button
+                    variant="danger"
+                    disabled={deletingUserId === u.id}
+                    onClick={() => deleteUser(u.id)}
+                  >
+                    Delete
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-3 text-xs text-zinc-500">
+            Admin list via GET /auth/{ref}/users (paginated, no password hashes). Deleting a user
+            removes their account; their existing JWT stops working on the next /me check.
           </p>
         </Card>
         <Card>

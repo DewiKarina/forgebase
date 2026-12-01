@@ -41,7 +41,23 @@ export const config = {
     "..",
     process.env.STORAGE_DIR || "../data/storage",
   ),
+  // Google OAuth for admin sign-in (optional). When any of these is
+  // unset, the Google endpoints answer 501 "Google OAuth not configured"
+  // instead of crashing or faking a login.
+  googleClientId: process.env.GOOGLE_CLIENT_ID || "",
+  googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
+  googleRedirectUri: process.env.GOOGLE_REDIRECT_URI || "",
+  // URL the Google callback redirects to with the admin tokens in the
+  // URL fragment (the dashboard Login page reads them). Defaults to "/".
+  frontendUrl: process.env.FRONTEND_URL || "",
+  // Rate limits (requests per minute per IP). 0 disables that bucket.
+  rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
+  rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
 };
+
+export const googleOAuthConfigured: boolean = Boolean(
+  config.googleClientId && config.googleClientSecret && config.googleRedirectUri,
+);
 
 /**
  * Live-site guard: the admin JWT secret must be a real, private secret.

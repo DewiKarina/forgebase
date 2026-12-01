@@ -27,8 +27,18 @@ together.
 | Auth | Admin signup/login (bcrypt, JWT access 15 min + rotating refresh 7 days). Per-project end-user signup/login with project-scoped JWTs. |
 | Storage | Buckets (public/private), multipart upload to local disk, metadata in PostgreSQL, key-gated private downloads, file listing and deletion. |
 | Realtime | WebSocket subscriptions with `INSERT`/`UPDATE`/`DELETE` change events, via PostgreSQL `LISTEN`/`NOTIFY` with a write-path broadcast fallback. |
-| Edge Functions | Deploy JavaScript function bodies per project and invoke them over HTTP. Sandboxed in Node `vm` (5 s timeout), with `fetch` access to the project's own database API. |
-| Dashboard | Admin console: login, projects, tables and rows, auth test harness, storage, edge functions, and API docs with copyable curl examples. |
+| Edge Functions | Deploy JavaScript function bodies per project and invoke them over HTTP. Sandboxed in Node `vm` (5 s timeout), with `fetch` access to the project's own database API and `ctx.secrets` for the project's server secrets. |
+| SQL Editor | Admin-only SQL endpoint and dashboard editor: read-only `SELECT`/`WITH` by default, writes only with `{allowWrite: true}`; single statements only, 5 s timeout, 1000-row cap, internal `forge` schema is read-only. |
+| Row Level Security | Per-table policies (role `anon` / `authenticated`, operation, allow/deny, optional `column=value` filter). Admin JWT and project API key bypass; no policies means open access. |
+| API keys | Retrieve keys with `GET /projects/:ref/keys` and rotate both keys plus the project JWT secret with `POST /projects/:ref/keys/rotate`. |
+| End users | Admin-only paginated user list (`GET /auth/:ref/users`) and user delete. |
+| Batch transactions | `POST /api/v1/:ref/batch` runs many inserts/updates/deletes in one Postgres transaction (all or nothing). |
+| Server secrets | Per-project secrets (`forge.project_secrets`) for per-site credentials. Values are never returned over HTTP; edge functions read them as `ctx.secrets`. |
+| Audit log | Every admin write (table, policy, key, secret, user, SQL write) is recorded in `forge.audit_log`, readable at `GET /api/v1/audit`. |
+| Schema changes | Add/drop columns on existing tables (`ALTER TABLE`), and foreign keys with `ON DELETE CASCADE` / `SET NULL` / `RESTRICT`. Dropping a table also removes its policies and table-scoped secrets. |
+| Rate limiting | 100 req/min on auth routes, 300 req/min elsewhere, configurable via `RATE_LIMIT_AUTH` / `RATE_LIMIT_GLOBAL`; 429 with `{error}`. |
+| Google sign-in | Optional admin sign-in with Google (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI`); returns 501 when unconfigured, never a fake login. |
+| Dashboard | Admin console: login, projects, tables and rows, SQL editor, auth test harness, storage, edge functions, and API docs with copyable curl examples. |
 | Deployment | Railway (`railway.json`), Render Blueprint (`render.yaml`), and VPS files (`deploy/` — Caddy, Nginx, systemd). Backup script included (`scripts/backup.sh`). |
 
 ## Quick start
@@ -66,11 +76,17 @@ Environment templates: `backend/.env.example` and
 commit a real `.env` — it is git-ignored.
 
 Verify the install with the included suite (backend running on port
-3000):
+3000). The suite needs a raised global rate limit because it makes
+~200 requests in under a minute — run the backend with
+`RATE_LIMIT_GLOBAL=10000` for the test run; the auth limit stays at
+its default 100 and is itself verified by step 43:
 
 ```bash
-cd backend && ./test-e2e.sh   # 30 checks: auth, projects, tables, CRUD,
-                               # storage, functions, realtime — see docs/TESTING.md
+cd backend && RATE_LIMIT_GLOBAL=10000 npm start   # in one terminal
+./test-e2e.sh                                      # in another terminal
+# 53 checks: auth, projects, tables, CRUD, storage, functions,
+# realtime, SQL editor, RLS, key rotation, users, secrets, batch,
+# audit log, foreign keys, rate limiting, long values — see docs/TESTING.md
 ```
 
 ## Deploy
@@ -91,23 +107,78 @@ cd backend && ./test-e2e.sh   # 30 checks: auth, projects, tables, CRUD,
 - **VPS** — see `deploy/README.md` for a full install with Caddy
   (automatic HTTPS) or Nginx, plus a systemd service.
 
+### Persistent storage
+
+Storage files live on local disk (`STORAGE_DIR`, default
+`data/storage`). On free tiers that disk is **ephemeral**: Railway
+redeploys and Render free web services wipe it, so uploaded files are
+lost on redeploy. For permanent file storage, mount persistent disk:
+
+- **Railway** — add a Volume to the service and mount it at the
+  storage path, then set `STORAGE_DIR` to that mount (see
+  `deploy/README.md`, "Persistent storage"). Volumes are a paid
+  feature on some plans; check the current Railway pricing before
+  promising persistence.
+- **Render** — attach a persistent disk to the web service and mount it
+  at the storage path (see the comment in `render.yaml`); free
+  services cannot attach disks.
+- **VPS** — the disk is yours; `STORAGE_DIR` persists across restarts
+  and is included in `scripts/backup.sh`.
+
+This is not verified on a live Railway/Render volume by the project —
+the note above describes the platform feature, not a tested setup.
+
 ## API overview
 
 Base URL `http://localhost:3000`. The full contract is in `SPEC.md`
 section 4; the API reference is in `backend/README.md`.
 
 - Admin: `POST /auth/admin/signup|login`, `POST /auth/refresh`,
-  `POST /projects`, `GET /projects`, `DELETE /projects/:ref`
+  `POST /projects`, `GET /projects`, `DELETE /projects/:ref`,
+  `GET /projects/:ref/keys`, `POST /projects/:ref/keys/rotate`,
+  `GET /api/v1/audit`
 - Tables: `POST /api/v1/:ref/tables`, `GET /api/v1/:ref/tables`,
-  auto REST `GET/POST/PATCH/DELETE /api/v1/:ref/tables/:table`
-- End-user auth: `POST /auth/:ref/signup|login`, `GET /auth/:ref/me`
+  auto REST `GET/POST/PATCH/DELETE /api/v1/:ref/tables/:table`,
+  `POST/DELETE /api/v1/:ref/tables/:table/columns` (add/drop column),
+  `POST /api/v1/:ref/batch` (multi-operation transaction)
+- SQL editor: `POST /api/v1/sql` (admin only)
+- Row Level Security: `GET/POST /api/v1/:ref/tables/:table/policies`,
+  `DELETE /api/v1/:ref/tables/:table/policies/:id`
+- Server secrets: `GET/POST /api/v1/:ref/secrets`,
+  `DELETE /api/v1/:ref/secrets/:key` (values are never returned)
+- End-user auth: `POST /auth/:ref/signup|login`, `GET /auth/:ref/me`,
+  `GET /auth/:ref/users`, `DELETE /auth/:ref/users/:id` (admin only)
 - Storage: `POST /storage/v1/:ref/buckets`, upload, download, list,
   delete
-- Edge functions: `POST /functions/v1/:ref`, `POST
-  /functions/v1/:ref/:slug`
+- Edge functions: `POST /functions/v1/:ref`, `GET /functions/v1/:ref`,
+  `POST /functions/v1/:ref/:slug` (invoke; `ctx.secrets` holds the
+  project's server secrets)
+- Google sign-in (admin): `GET /auth/admin/google/url`,
+  `GET /auth/admin/google/callback`
 - Realtime: `WS /realtime/v1`
 
-Errors are always JSON `{error: "<message>"}`.
+Errors are always JSON `{error: "<message>"}`. Client mistakes (bad
+input, empty JSON body, unknown column) return `400`, never `500`.
+
+## Google sign-in (optional)
+
+Admin sign-in with Google is implemented but unconfigured by default.
+To enable it:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/),
+   create a project, enable the Google Identity API, and create an
+   OAuth 2.0 Client ID (type: Web application).
+2. Add the authorized redirect URI
+   `https://your-domain/auth/admin/google/callback`.
+3. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and
+   `GOOGLE_REDIRECT_URI` in the backend environment and restart.
+4. The dashboard login page then shows an enabled "Sign in with
+   Google" button. Signing in matches or creates an admin account by
+   email.
+
+Without those variables the OAuth endpoints return `501 "Google OAuth
+not configured"` and the button is disabled with that explanation — a
+login is never faked.
 
 ## Project structure
 
@@ -128,6 +199,9 @@ backend/
   README.md
   migrations/
     001_init.sql
+    002_policies.sql
+    003_secrets_audit.sql
+    004_realtime_cap.sql
   package-lock.json
   package.json
   src/
@@ -139,8 +213,14 @@ backend/
     realtime.ts
     routes/
       admin.ts
+      audit.ts
+      batch.ts
       functions.ts
+      googleAuth.ts
+      policies.ts
       projectAuth.ts
+      secrets.ts
+      sql.ts
       storage.ts
       tables.ts
     seed.ts
@@ -174,6 +254,7 @@ dashboard/
         AuthTab.tsx
         FunctionsTab.tsx
         ProjectDetail.tsx
+        SqlTab.tsx
         StorageTab.tsx
         TablesTab.tsx
   tsconfig.app.json
@@ -199,10 +280,11 @@ scripts/
 ## Testing
 
 See `docs/TESTING.md`. The end-to-end suite (`backend/test-e2e.sh`)
-runs 30 checks against a running backend and prints `E2E DONE` when
+runs 53 checks against a running backend and prints `E2E DONE` when
 all of them pass. The negative checks (wrong password, invalid table
-name, wrong row type, unauthenticated private download) are expected to
-return `400`/`401` — those responses are the correct behaviour.
+name, wrong row type, unauthenticated private download, denied RLS
+policy, failed batch rollback) are expected to return
+`400`/`401`/`403` — those responses are the correct behaviour.
 
 ## Security
 
@@ -213,13 +295,21 @@ report a vulnerability.
 
 ## Known limits
 
-- Google OAuth is not wired up; auth is email/password only.
-- Project API keys are returned only once, at project creation — save
-  them then. There is no endpoint to retrieve or rotate a key.
-- There is no admin endpoint to list a project's end users or list
-  deployed functions.
+- Google OAuth is implemented but unconfigured by default; until
+  `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI`
+  are set, auth is email/password only (see "Google sign-in" above).
+- Row Level Security is basic: per-table allow/deny per role with an
+  optional single `column=value` filter. There is no row-ownership
+  expression language and no per-row policy on the dashboard beyond
+  that filter.
+- Foreign keys work only inside one project (cross-project references
+  are not supported), and there is no migration UI beyond add/drop
+  column.
 - Edge functions are deployed as a function body (`input` and `ctx` in
   scope, `return` JSON), not as ES modules.
+- Realtime change events over `LISTEN`/`NOTIFY` are capped at 8000
+  bytes: for very large rows the event carries only the row id plus
+  `"truncated": true` — subscribers fetch the row themselves.
 - Free-tier hosting limits apply on Railway and Render (see Deploy
   above); for permanent file storage, point storage at persistent disk
   or external storage.

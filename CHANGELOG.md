@@ -5,6 +5,64 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- SQL Editor: admin-only `POST /api/v1/sql` (read-only `SELECT`/`WITH`
+  by default, writes only with `{allowWrite: true}`; single statements
+  only, 5 s timeout, 1000-row cap, internal `forge` schema read-only)
+  plus a dashboard SQL Editor tab.
+- Row Level Security: per-table policies (`forge.table_policies`)
+  for roles `anon` / `authenticated`, enforced in auto REST and batch;
+  admin JWT and project API key bypass; dashboard UI in the Tables tab.
+- API key management: `GET /projects/:ref/keys` and
+  `POST /projects/:ref/keys/rotate` (regenerates both keys and the
+  project JWT secret); dashboard API Docs tab shows keys and a Rotate
+  button.
+- End-user list: admin-only paginated `GET /auth/:ref/users` (no
+  password hashes) and `DELETE /auth/:ref/users/:id`; dashboard Auth
+  tab shows the list.
+- Batch transactions: `POST /api/v1/:ref/batch` runs up to 50
+  inserts/updates/deletes in one Postgres transaction (all or
+  nothing), with RLS enforced per operation.
+- Server secrets: `forge.project_secrets` with admin-only set/list/
+  delete endpoints; values are never returned over HTTP, and edge
+  functions read them as `ctx.secrets`.
+- Audit log: `forge.audit_log` records every admin write (table,
+  policy, key, secret, user, SQL write); `GET /api/v1/audit` (admin,
+  paginated, filterable by project).
+- Schema changes: add/drop columns on existing tables; foreign keys
+  via `references: {table, column, onDelete}` in column definitions
+  (`cascade` / `set null` / `restrict`, same project only). Dropping a
+  table also removes its policies and table-scoped secrets.
+- Rate limiting: `@fastify/rate-limit`, 100 req/min on `/auth/*`,
+  300 req/min elsewhere, via `RATE_LIMIT_AUTH` / `RATE_LIMIT_GLOBAL`.
+- Google OAuth: admin sign-in flow (`/auth/admin/google/url`,
+  `/auth/admin/google/callback`) verifying the Google ID token; 501
+  "Google OAuth not configured" when the env vars are unset.
+- Long values: JSON body limit raised from 1 MiB to 10 MiB; project
+  slugs up to 80 chars (`slugify()`); dashboard function editor 24
+  rows, SQL editor 12 rows, no column cap on table creation, text/jsonb
+  row values use a resizable textarea.
+- E2E suite grew from 30 to 53 checks (steps 31–53 cover the above,
+  plus a 25-column table, a 100,000-char text value, and a ~50 KB edge
+  function code round-trip).
+
+### Fixed
+
+- Inserting a plain string into a `jsonb` column returned 500; it now
+  returns 400 with a clear message (a string that itself parses as
+  JSON is still accepted and stored as that JSON value).
+- `GET`/`DELETE` requests carrying `Content-Type: application/json`
+  with no body returned 500; an empty JSON body is now treated as
+  `{}` and the request runs normally.
+- `pg_notify` payloads over 8000 bytes made any large-row write fail
+  with a 500; the realtime trigger now sends a compact event (row id
+  + `"truncated": true`) for oversized rows.
+- Database errors that are really client mistakes (foreign-key
+  violation, duplicate value, missing required value, dependent
+  tables on drop) now return 400 with the database message instead
+  of 500.
+
 ### Security
 
 - The backend now refuses to start with a missing, placeholder, or
@@ -50,5 +108,7 @@ Backend-as-a-Service.
 - Documentation: product specification (`SPEC.md`), architecture and
   testing guides (`docs/`), and ownership transfer terms
   (`TRANSFER.md`).
-- End-to-end test suite: `backend/test-e2e.sh` (30 checks covering
-  auth, projects, tables, CRUD, storage, functions, and realtime).
+- End-to-end test suite: `backend/test-e2e.sh` (53 checks covering
+  auth, projects, tables, CRUD, storage, functions, realtime, SQL
+  editor, RLS, key rotation, users, secrets, batch, audit log,
+  foreign keys, rate limiting, and long values).

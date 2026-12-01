@@ -35,3 +35,4 @@ cd "$ROOT/dashboard"
 npm ci --include=dev
 npm run build
 echo "[railway-build] OK"
+

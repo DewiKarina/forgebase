@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { API_URL, saveProjectKeys, type Project } from '../../lib/api';
-import { Button, Card, CodeBlock, CopyButton, Input, labelCls } from '../../components/ui';
+import { useCallback, useEffect, useState } from 'react';
+import { API_URL, api, saveProjectKeys, type Project } from '../../lib/api';
+import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
 
 export default function ApiDocsTab({
   project,
@@ -16,6 +16,51 @@ export default function ApiDocsTab({
   const [pasteKey, setPasteKey] = useState('');
   const [pasteAnon, setPasteAnon] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
+  const [rotating, setRotating] = useState(false);
+
+  // Keys are retrievable from the server (GET /projects/:ref/keys), so a
+  // project created elsewhere still shows its keys here.
+  const fetchKeys = useCallback(async () => {
+    if (apiKey) return; // already known in this browser
+    setKeysLoading(true);
+    setKeysError(null);
+    try {
+      const keys = await api<{ apiKey: string; anonKey: string }>(`/projects/${project.ref}/keys`);
+      saveProjectKeys(project.ref, keys);
+      onKeysSaved();
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : 'Failed to load keys');
+    } finally {
+      setKeysLoading(false);
+    }
+  }, [apiKey, project.ref, onKeysSaved]);
+
+  useEffect(() => {
+    fetchKeys();
+  }, [fetchKeys]);
+
+  async function rotateKeys() {
+    if (!window.confirm(
+      'Rotate the project keys? The current API key, anon key and end-user JWTs will stop working immediately. Update any app using the old keys.',
+    )) return;
+    setRotating(true);
+    setKeysError(null);
+    try {
+      const keys = await api<{ apiKey: string; anonKey: string }>(
+        `/projects/${project.ref}/keys/rotate`,
+        { method: 'POST', body: {} },
+      );
+      saveProjectKeys(project.ref, keys);
+      setSavedMsg('Keys rotated — old keys no longer work.');
+      onKeysSaved();
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : 'Key rotation failed');
+    } finally {
+      setRotating(false);
+    }
+  }
 
   const exampleTable = 'posts';
 
@@ -97,11 +142,23 @@ curl -X POST -H "Content-Type: application/json" \\
           </div>
         </div>
         <p className="mt-3 text-xs leading-relaxed text-zinc-500">
-          The API key and anon key are returned only once, at project creation (SPEC section 4).
-          They cannot be retrieved again via the API — if you lost them, create a new project or
-          ask the backend to add key rotation. This dashboard keeps the saved copy in your browser
-          only.
+          Keys are fetched from the server (GET /projects/{project.ref}/keys), so they are
+          available even if this browser never created the project. Rotate them below if they
+          leak — rotation also regenerates the per-project JWT secret, so old end-user tokens
+          stop working too.
         </p>
+        <ErrorBox error={keysError} />
+        {keysLoading && <div className="mt-3"><Spinner label="Loading keys…" /></div>}
+        {savedMsg && <p className="mt-3 text-sm text-emerald-300">{savedMsg}</p>}
+        <div className="mt-3">
+          <Button
+            variant="danger"
+            onClick={rotateKeys}
+            disabled={rotating}
+          >
+            {rotating ? 'Rotating…' : 'Rotate keys'}
+          </Button>
+        </div>
       </Card>
 
       {!apiKey && (
