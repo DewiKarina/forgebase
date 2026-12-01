@@ -7,8 +7,9 @@ import {
   type ProjectCreated,
 } from '../lib/api';
 import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, PageHeader, Spinner } from '../components/ui';
+import { navigate, projectUrl } from '../lib/router';
 
-export default function Projects({ onOpen }: { onOpen: (project: Project) => void }) {
+export default function Projects() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -123,7 +124,7 @@ export default function Projects({ onOpen }: { onOpen: (project: Project) => voi
               </div>
             </div>
             <div className="mt-3">
-              <Button variant="secondary" onClick={() => onOpen(created)}>
+              <Button variant="secondary" onClick={() => navigate(projectUrl(created.ref))}>
                 Open project
               </Button>
             </div>
@@ -168,7 +169,7 @@ export default function Projects({ onOpen }: { onOpen: (project: Project) => voi
                   </p>
                 )}
                 <div className="mt-4 flex gap-2">
-                  <Button variant="primary" onClick={() => onOpen(p)}>
+                  <Button variant="primary" onClick={() => navigate(projectUrl(p.ref))}>
                     Open
                   </Button>
                   {confirmDelete === p.ref ? (

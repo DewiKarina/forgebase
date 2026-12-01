@@ -1,60 +1,109 @@
+// ForgeBase admin console — multi-page, hash-routed.
+// Global pages: Home, Projects, Audit Logs, Settings.
+// Project pages (sidebar inside the project): Overview, Table Editor,
+// SQL Editor, Authentication, Storage, Edge Functions, Secrets, Realtime,
+// API Docs, Project Settings. Every page talks to the real backend API;
+// there is no mock data anywhere in this console.
+
 import { useState } from 'react';
 import Login from './pages/Login';
+import Home from './pages/Home';
 import Projects from './pages/Projects';
-import ProjectDetail from './pages/project/ProjectDetail';
-import { clearAdminSession, getAdminEmail, getAdminToken, type Project } from './lib/api';
-import { Button } from './components/ui';
+import AuditLogs from './pages/AuditLogs';
+import Settings from './pages/Settings';
+import ProjectLayout from './pages/project/ProjectLayout';
+import ProjectOverview from './pages/project/ProjectOverview';
+import TablesTab from './pages/project/TablesTab';
+import SqlTab from './pages/project/SqlTab';
+import AuthTab from './pages/project/AuthTab';
+import StorageTab from './pages/project/StorageTab';
+import FunctionsTab from './pages/project/FunctionsTab';
+import SecretsPage from './pages/project/SecretsPage';
+import RealtimePage from './pages/project/RealtimePage';
+import ApiDocsTab from './pages/project/ApiDocsTab';
+import ProjectSettings from './pages/project/ProjectSettings';
+import { Shell } from './components/layout';
+import { clearAdminSession, getAdminToken } from './lib/api';
+import { useHashRoute } from './lib/router';
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean>(() => getAdminToken() !== null);
-  const [project, setProject] = useState<Project | null>(null);
-  const email = getAdminEmail();
+  const route = useHashRoute();
 
   function logout() {
     clearAdminSession();
-    setProject(null);
     setAuthed(false);
+    window.location.hash = '#/';
   }
 
   if (!authed) {
     return <Login onLoggedIn={() => setAuthed(true)} />;
   }
 
-  return (
-    <div className="min-h-screen bg-[#0b0d10] text-zinc-200">
-      <header className="border-b border-zinc-800 bg-zinc-950/80">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3">
-          <button
-            type="button"
-            onClick={() => setProject(null)}
-            className="flex items-center gap-2 text-left"
-          >
-            <span className="flex h-8 w-8 items-center justify-center rounded-md bg-emerald-600 text-sm font-bold text-white">
-              F
-            </span>
-            <span className="text-base font-semibold text-zinc-50">ForgeBase</span>
-            <span className="hidden text-xs text-zinc-500 sm:inline">admin console</span>
-          </button>
-          <div className="flex items-center gap-3">
-            {email && <span className="hidden text-sm text-zinc-400 sm:inline">{email}</span>}
-            <Button variant="secondary" onClick={logout}>
-              Log out
-            </Button>
-          </div>
-        </div>
-      </header>
+  if (route.name === 'project') {
+    const page = route.page;
+    return (
+      <ProjectLayout route={route} page={page} onLogout={logout}>
+        {({ project, apiKey, anonKey, onKeysSaved }) => {
+          switch (page) {
+            case 'overview':
+              return <ProjectOverview project={project} apiKey={apiKey} anonKey={anonKey} onKeysSaved={onKeysSaved} />;
+            case 'tables':
+              return <TablesTab ref={project.ref} apiKey={apiKey} />;
+            case 'sql':
+              return <SqlTab ref={project.ref} />;
+            case 'auth':
+              return <AuthTab ref={project.ref} />;
+            case 'storage':
+              return <StorageTab ref={project.ref} apiKey={apiKey} />;
+            case 'functions':
+              return <FunctionsTab ref={project.ref} apiKey={apiKey} />;
+            case 'secrets':
+              return <SecretsPage project={project} apiKey={apiKey} anonKey={anonKey} onKeysSaved={onKeysSaved} />;
+            case 'realtime':
+              return <RealtimePage project={project} apiKey={apiKey} anonKey={anonKey} onKeysSaved={onKeysSaved} />;
+            case 'api':
+              return (
+                <ApiDocsTab
+                  project={project}
+                  apiKey={apiKey}
+                  anonKey={anonKey}
+                  onKeysSaved={onKeysSaved}
+                />
+              );
+            case 'settings':
+              return <ProjectSettings project={project} apiKey={apiKey} anonKey={anonKey} onKeysSaved={onKeysSaved} />;
+          }
+        }}
+      </ProjectLayout>
+    );
+  }
 
-      <main className="mx-auto max-w-6xl px-4 py-6">
-        {project ? (
-          <ProjectDetail project={project} onBack={() => setProject(null)} />
-        ) : (
-          <Projects onOpen={setProject} />
-        )}
-      </main>
-
-      <footer className="border-t border-zinc-800 py-4 text-center text-xs text-zinc-600">
-        ForgeBase — self-hosted Backend-as-a-Service. No paid services, no third-party components.
-      </footer>
-    </div>
-  );
+  switch (route.name) {
+    case 'projects':
+      return (
+        <Shell route={route} title="Projects" subtitle="Each project gets its own Postgres schema, API key and anon key." onLogout={logout}>
+          <Projects />
+        </Shell>
+      );
+    case 'audit':
+      return (
+        <Shell route={route} title="Audit Logs" subtitle="Every admin write, newest first." onLogout={logout}>
+          <AuditLogs />
+        </Shell>
+      );
+    case 'settings':
+      return (
+        <Shell route={route} title="Settings" subtitle="Admin account, server health and environment." onLogout={logout}>
+          <Settings />
+        </Shell>
+      );
+    case 'home':
+    default:
+      return (
+        <Shell route={route} title="Home" subtitle="Your ForgeBase instance at a glance." onLogout={logout}>
+          <Home />
+        </Shell>
+      );
+  }
 }

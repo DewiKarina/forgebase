@@ -16,6 +16,9 @@ export default function SqlTab({ ref }: { ref: string }) {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SqlResult | null>(null);
+  const [history, setHistory] = useState<
+    { sql: string; at: string; ok: boolean; rowCount: number | null; error: string | null }[]
+  >([]);
 
   async function run(e: FormEvent) {
     e.preventDefault();
@@ -29,8 +32,15 @@ export default function SqlTab({ ref }: { ref: string }) {
         body: { sql, allowWrite, projectRef: ref },
       });
       setResult(res);
+      setHistory((h) =>
+        [{ sql, at: new Date().toLocaleTimeString(), ok: true, rowCount: res.rowCount, error: null }, ...h].slice(0, 20),
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Query failed');
+      const msg = err instanceof Error ? err.message : 'Query failed';
+      setError(msg);
+      setHistory((h) =>
+        [{ sql, at: new Date().toLocaleTimeString(), ok: false, rowCount: null, error: msg }, ...h].slice(0, 20),
+      );
     } finally {
       setRunning(false);
     }
@@ -109,6 +119,40 @@ export default function SqlTab({ ref }: { ref: string }) {
               <CodeBlock code={JSON.stringify(result.rows, null, 2)} lang="json" />
             </div>
           </details>
+        </Card>
+      )}
+
+      {history.length > 0 && (
+        <Card>
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-zinc-100">Run history</h2>
+            <Button variant="secondary" onClick={() => setHistory([])}>
+              Clear
+            </Button>
+          </div>
+          <ul className="space-y-1">
+            {history.map((h, i) => (
+              <li key={`${h.at}-${i}`}>
+                <button
+                  type="button"
+                  onClick={() => setSql(h.sql)}
+                  className="w-full rounded-md px-3 py-2 text-left text-sm hover:bg-zinc-800"
+                  title="Load this query back into the editor"
+                >
+                  <span className={`mr-2 font-mono text-xs ${h.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+                    {h.ok ? `OK${h.rowCount !== null ? ` · ${h.rowCount} row(s)` : ''}` : 'ERROR'}
+                  </span>
+                  <span className="font-mono text-xs text-zinc-300">{h.sql}</span>
+                  <span className="ml-2 text-xs text-zinc-500">{h.at}</span>
+                  {h.error && <span className="block truncate font-mono text-xs text-red-300">{h.error}</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-zinc-500">
+            Click a past run to load its SQL back into the editor. History lives only in this
+            browser session.
+          </p>
         </Card>
       )}
     </div>

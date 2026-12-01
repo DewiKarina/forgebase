@@ -58,6 +58,18 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
   const [insertError, setInsertError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // ALTER TABLE: add / drop a column on the selected table.
+  const [addColName, setAddColName] = useState('');
+  const [addColType, setAddColType] = useState<TableColumn['type']>('text');
+  const [addColNullable, setAddColNullable] = useState(true);
+  const [addColFk, setAddColFk] = useState(false);
+  const [addColFkTable, setAddColFkTable] = useState('');
+  const [addColFkColumn, setAddColFkColumn] = useState('id');
+  const [addColFkOnDelete, setAddColFkOnDelete] = useState<'cascade' | 'set null' | 'restrict'>('cascade');
+  const [altering, setAltering] = useState(false);
+  const [alterError, setAlterError] = useState<string | null>(null);
+  const [droppingCol, setDroppingCol] = useState<string | null>(null);
+
   // Row-level security policies for the selected table.
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [policiesError, setPoliciesError] = useState<string | null>(null);
@@ -172,7 +184,10 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
 
   async function createTable(e: FormEvent) {
     e.preventDefault();
-    const cols = columns.filter((c) => c.name.trim() !== '');
+    // Drop an FK declaration whose target table was left empty.
+    const cols = columns
+      .filter((c) => c.name.trim() !== '')
+      .map((c) => (c.references && !c.references.table ? { ...c, references: undefined } : c));
     if (!newName.trim() || cols.length === 0) {
       setError('Table name and at least one column are required.');
       return;
@@ -213,6 +228,49 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
       setInsertError(err instanceof Error ? err.message : 'Failed to insert row');
     } finally {
       setInserting(false);
+    }
+  }
+
+  async function addColumn(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedTable || !addColName.trim()) return;
+    setAltering(true);
+    setAlterError(null);
+    try {
+      const body: Record<string, unknown> = {
+        name: addColName.trim(),
+        type: addColType,
+        nullable: addColNullable,
+      };
+      if (addColFk && addColFkTable) {
+        body.references = { table: addColFkTable, column: addColFkColumn.trim() || 'id', onDelete: addColFkOnDelete };
+      }
+      await api(`/api/v1/${ref}/tables/${selectedTable.name}/columns`, { method: 'POST', body });
+      setAddColName('');
+      setAddColFk(false);
+      setAddColFkTable('');
+      await loadTables();
+      await loadRows();
+    } catch (err) {
+      setAlterError(err instanceof Error ? err.message : 'Failed to add column');
+    } finally {
+      setAltering(false);
+    }
+  }
+
+  async function dropColumn(column: string) {
+    if (!selectedTable) return;
+    if (!window.confirm(`Drop column "${column}" from ${selectedTable.name}? Existing data in that column is lost.`)) return;
+    setDroppingCol(column);
+    setAlterError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selectedTable.name}/columns/${column}`, { method: 'DELETE' });
+      await loadTables();
+      await loadRows();
+    } catch (err) {
+      setAlterError(err instanceof Error ? err.message : 'Failed to drop column');
+    } finally {
+      setDroppingCol(null);
     }
   }
 
@@ -263,51 +321,124 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
             </div>
             <div className="space-y-2">
               {columns.map((col, i) => (
-                <div key={i} className="flex gap-2">
-                  <Input
-                    value={col.name}
-                    onChange={(e) => {
-                      const next = [...columns];
-                      next[i] = { ...next[i], name: e.target.value };
-                      setColumns(next);
-                    }}
-                    placeholder="column name"
-                    aria-label={`Column ${i + 1} name`}
-                  />
-                  <Select
-                    value={col.type}
-                    onChange={(e) => {
-                      const next = [...columns];
-                      next[i] = { ...next[i], type: e.target.value as TableColumn['type'] };
-                      setColumns(next);
-                    }}
-                    aria-label={`Column ${i + 1} type`}
-                    className="w-32 shrink-0"
-                  >
-                    {COLUMN_TYPES.map((t) => (
-                      <option key={t} value={t}>{t}</option>
-                    ))}
-                  </Select>
-                  <label className="flex shrink-0 items-center gap-1 text-xs text-zinc-400" title="Nullable">
-                    <input
-                      type="checkbox"
-                      checked={col.nullable ?? true}
+                <div key={i} className="space-y-1 rounded-md border border-zinc-800/80 p-2">
+                  <div className="flex gap-2">
+                    <Input
+                      value={col.name}
                       onChange={(e) => {
                         const next = [...columns];
-                        next[i] = { ...next[i], nullable: e.target.checked };
+                        next[i] = { ...next[i], name: e.target.value };
                         setColumns(next);
                       }}
+                      placeholder="column name"
+                      aria-label={`Column ${i + 1} name`}
                     />
-                    null
-                  </label>
-                  <Button
-                    variant="ghost"
-                    onClick={() => setColumns(columns.filter((_, j) => j !== i))}
-                    disabled={columns.length <= 1}
-                    aria-label={`Remove column ${i + 1}`}
-                  >
-                    ✕
-                  </Button>
+                    <Select
+                      value={col.type}
+                      onChange={(e) => {
+                        const next = [...columns];
+                        next[i] = { ...next[i], type: e.target.value as TableColumn['type'] };
+                        setColumns(next);
+                      }}
+                      aria-label={`Column ${i + 1} type`}
+                      className="w-32 shrink-0"
+                    >
+                      {COLUMN_TYPES.map((t) => (
+                        <option key={t} value={t}>{t}</option>
+                      ))}
+                    </Select>
+                    <label className="flex shrink-0 items-center gap-1 text-xs text-zinc-400" title="Nullable">
+                      <input
+                        type="checkbox"
+                        checked={col.nullable ?? true}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[i] = { ...next[i], nullable: e.target.checked };
+                          setColumns(next);
+                        }}
+                      />
+                      null
+                    </label>
+                    <Button
+                      variant="secondary"
+                      title="Foreign key — reference another table in this project"
+                      onClick={() => {
+                        const next = [...columns];
+                        next[i] = col.references
+                          ? { ...col, references: undefined }
+                          : {
+                              ...col,
+                              references: {
+                                table: tables[0]?.name ?? '',
+                                column: 'id',
+                                onDelete: 'cascade' as const,
+                              },
+                            };
+                        setColumns(next);
+                      }}
+                    >
+                      {col.references ? 'FK ✓' : 'FK'}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      onClick={() => setColumns(columns.filter((_, j) => j !== i))}
+                      disabled={columns.length <= 1}
+                      aria-label={`Remove column ${i + 1}`}
+                    >
+                      ✕
+                    </Button>
+                  </div>
+                  {col.references && (
+                    <div className="flex flex-wrap gap-2 pl-1">
+                      <Select
+                        value={col.references.table}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[i] = { ...next[i], references: { ...next[i].references!, table: e.target.value } };
+                          setColumns(next);
+                        }}
+                        aria-label={`Column ${i + 1} references table`}
+                        className="w-40"
+                      >
+                        <option value="">— target table —</option>
+                        {tables.map((t) => (
+                          <option key={t.name} value={t.name}>{t.name}</option>
+                        ))}
+                      </Select>
+                      <Input
+                        value={col.references.column}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[i] = { ...next[i], references: { ...next[i].references!, column: e.target.value } };
+                          setColumns(next);
+                        }}
+                        placeholder="target column (id)"
+                        aria-label={`Column ${i + 1} references column`}
+                        className="w-32"
+                      />
+                      <Select
+                        value={col.references.onDelete}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[i] = {
+                            ...next[i],
+                            references: {
+                              ...next[i].references!,
+                              onDelete: e.target.value as 'cascade' | 'set null' | 'restrict',
+                            },
+                          };
+                          setColumns(next);
+                        }}
+                        aria-label={`Column ${i + 1} on delete`}
+                        className="w-32"
+                      >
+                        <option value="cascade">cascade</option>
+                        <option value="set null">set null</option>
+                        <option value="restrict">restrict</option>
+                      </Select>
+                      <span className="self-center text-xs text-zinc-500">references → on delete</span>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -371,7 +502,13 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                 </Button>
               </div>
               <p className="mb-3 text-xs text-zinc-500">
-                Columns: {selectedTable.columns.map((c) => `${c.name}:${c.type}`).join(', ')}
+                Columns:{' '}
+                {selectedTable.columns
+                  .map(
+                    (c) =>
+                      `${c.name}:${c.type}${c.references ? ` → ${c.references.table}.${c.references.column} (${c.references.onDelete})` : ''}`,
+                  )
+                  .join(', ')}
               </p>
               <ErrorBox error={rowsError} />
               {rowsLoading ? (
@@ -412,6 +549,85 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                   </table>
                 </div>
               )}
+            </Card>
+
+            <Card>
+              <h2 className="mb-3 text-sm font-semibold text-zinc-100">
+                Schema — alter table <span className="font-mono">{selectedTable.name}</span>
+              </h2>
+              <ul className="mb-3 space-y-1">
+                {selectedTable.columns.map((c) => (
+                  <li key={c.name} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                    <span className="font-mono text-xs text-zinc-200">
+                      {c.name}: {c.type}
+                      {c.nullable === false ? ' NOT NULL' : ''}
+                      {c.references ? ` → ${c.references.table}.${c.references.column} (on delete ${c.references.onDelete})` : ''}
+                    </span>
+                    {c.name !== 'id' && c.name !== 'created_at' ? (
+                      <Button variant="danger" disabled={droppingCol === c.name} onClick={() => dropColumn(c.name)}>
+                        Drop
+                      </Button>
+                    ) : (
+                      <span className="text-xs text-zinc-500">reserved</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <form onSubmit={addColumn} className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="add-col-name">New column</label>
+                  <Input id="add-col-name" value={addColName} onChange={(e) => setAddColName(e.target.value)} placeholder="column name" />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="add-col-type">Type</label>
+                  <Select id="add-col-type" value={addColType} onChange={(e) => setAddColType(e.target.value as TableColumn['type'])}>
+                    {COLUMN_TYPES.map((t) => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </Select>
+                </div>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={addColNullable} onChange={(e) => setAddColNullable(e.target.checked)} />
+                  Nullable
+                </label>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={addColFk} onChange={(e) => setAddColFk(e.target.checked)} />
+                  Foreign key
+                </label>
+                {addColFk && (
+                  <>
+                    <div>
+                      <label className={labelCls} htmlFor="add-col-fk-table">References table</label>
+                      <Select id="add-col-fk-table" value={addColFkTable} onChange={(e) => setAddColFkTable(e.target.value)}>
+                        <option value="">— target table —</option>
+                        {tables.map((t) => (
+                          <option key={t.name} value={t.name}>{t.name}</option>
+                        ))}
+                      </Select>
+                    </div>
+                    <div>
+                      <label className={labelCls} htmlFor="add-col-fk-col">References column</label>
+                      <Input id="add-col-fk-col" value={addColFkColumn} onChange={(e) => setAddColFkColumn(e.target.value)} placeholder="id" />
+                    </div>
+                    <div>
+                      <label className={labelCls} htmlFor="add-col-fk-del">On delete</label>
+                      <Select id="add-col-fk-del" value={addColFkOnDelete} onChange={(e) => setAddColFkOnDelete(e.target.value as 'cascade' | 'set null' | 'restrict')}>
+                        <option value="cascade">cascade</option>
+                        <option value="set null">set null</option>
+                        <option value="restrict">restrict</option>
+                      </Select>
+                    </div>
+                  </>
+                )}
+                <Button type="submit" disabled={altering || !addColName.trim()}>
+                  {altering ? 'Adding…' : 'Add column'}
+                </Button>
+              </form>
+              <ErrorBox error={alterError} />
+              <p className="mt-2 text-xs text-zinc-500">
+                Dropping <code className="font-mono">id</code> and <code className="font-mono">created_at</code> is
+                blocked by the backend — they are auto-added to every table.
+              </p>
             </Card>
 
             <Card>

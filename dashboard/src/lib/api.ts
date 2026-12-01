@@ -162,11 +162,18 @@ export interface ProjectCreated extends Project {
   anonKey: string;
 }
 
+export interface ForeignKeyRef {
+  table: string;
+  column: string;
+  onDelete: 'cascade' | 'set null' | 'restrict';
+}
+
 export interface TableColumn {
   name: string;
   type: 'text' | 'integer' | 'real' | 'boolean' | 'timestamp' | 'jsonb' | 'uuid';
   nullable?: boolean;
   primary?: boolean;
+  references?: ForeignKeyRef;
 }
 export interface TableDef {
   name: string;

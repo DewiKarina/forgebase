@@ -38,7 +38,7 @@ together.
 | Schema changes | Add/drop columns on existing tables (`ALTER TABLE`), and foreign keys with `ON DELETE CASCADE` / `SET NULL` / `RESTRICT`. Dropping a table also removes its policies and table-scoped secrets. |
 | Rate limiting | 100 req/min on auth routes, 300 req/min elsewhere, configurable via `RATE_LIMIT_AUTH` / `RATE_LIMIT_GLOBAL`; 429 with `{error}`. |
 | Google sign-in | Optional admin sign-in with Google (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI`); returns 501 when unconfigured, never a fake login. |
-| Dashboard | Admin console: login, projects, tables and rows, SQL editor, auth test harness, storage, edge functions, and API docs with copyable curl examples. |
+| Dashboard | Multi-page admin console with sidebar navigation (hash-routed, so every page has its own URL): Home overview with live stats, Projects, Audit Logs, Settings, and per project — Overview, Table Editor (rows, ALTER TABLE add/drop column, foreign keys, RLS policies), SQL Editor with run history, Authentication, Storage, Edge Functions, Secrets, live Realtime feed, API Docs, Project Settings. Every page calls the real backend — no mock data. |
 | Deployment | Railway (`railway.json`), Render Blueprint (`render.yaml`), and VPS files (`deploy/` — Caddy, Nginx, systemd). Backup script included (`scripts/backup.sh`). |
 
 ## Quick start

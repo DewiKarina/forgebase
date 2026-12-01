@@ -36,6 +36,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   table also removes its policies and table-scoped secrets.
 - Rate limiting: `@fastify/rate-limit`, 100 req/min on `/auth/*`,
   300 req/min elsewhere, via `RATE_LIMIT_AUTH` / `RATE_LIMIT_GLOBAL`.
+- Multi-page dashboard rebuild: sidebar navigation with hash routing
+  (every page has its own URL — `#/`, `#/projects`, `#/audit`,
+  `#/settings`, `#/project/:ref/:page`). New pages: Home overview with
+  live stats from the real endpoints (projects, tables, users, buckets,
+  functions, audit), global Audit Logs page (project filter,
+  pagination), Settings page (admin email, live `/health`, Google OAuth
+  configured-or-not read from the real endpoint, rate-limit defaults,
+  docs links), per-project Overview (keys with copy + rotate, per-table
+  row counts), Secrets page (names only, set/delete via the real
+  endpoints), live Realtime page (real WebSocket to `/realtime/v1`,
+  change-event feed), Project Settings (key management, delete project
+  danger zone). Table Editor now has ALTER TABLE add/drop column UI and
+  foreign-key fields on column creation; SQL Editor keeps a run history.
+  Every number, button and form calls the real backend — no mock data.
+  Verified live against the local backend (project/table/SQL/user/file/
+  function/secret/policy/key-rotation/audit/WebSocket all exercised,
+  including a deny-anon policy actually blocking an anon read with 403).
 - Google OAuth: admin sign-in flow (`/auth/admin/google/url`,
   `/auth/admin/google/callback`) verifying the Google ID token; 501
   "Google OAuth not configured" when the env vars are unset.
