@@ -1,0 +1,21 @@
+{
+  "$schema": "https://railpack.com/schema.json",
+  "providers": ["node"],
+  "steps": {
+    "install": {
+      "commands": [
+        "cd backend && npm install",
+        "cd dashboard && npm install"
+      ]
+    },
+    "build": {
+      "commands": [
+        "cd backend && npm run build && node dist/migrate.js || true",
+        "cd dashboard && npm run build"
+      ]
+    }
+  },
+  "deploy": {
+    "startCommand": "bash scripts/render-start.sh"
+  }
+}
