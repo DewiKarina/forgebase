@@ -1,13 +1,5 @@
-// ForgeBase — public landing page for visitors, admin console behind login.
-// Visitors who are not logged in see the landing page at #/; the admin
-// login lives at #/login. Logged-in admins go straight to the console.
-// Every page talks to the real backend API; there is no mock data
-// anywhere in this console, and the landing page lists only features
-// that are HAVE in SUPABASE-PARITY.md.
-
 import { useState } from 'react';
 import Login from './pages/Login';
-import Landing from './pages/Landing';
 import Home from './pages/Home';
 import Projects from './pages/Projects';
 import AuditLogs from './pages/AuditLogs';
@@ -56,10 +48,7 @@ export default function App() {
   if (!authed) {
     // OAuth callbacks land here as #admin_token=... — Login reads the
     // tokens out of the hash, so it must render for those too.
-    if (route.name === 'login' || window.location.hash.includes('admin_token=')) {
-      return <Login onLoggedIn={handleLoggedIn} />;
-    }
-    return <Landing />;
+    return <Login onLoggedIn={handleLoggedIn} />;
   }
 
   if (route.name === 'project') {
