@@ -10,7 +10,7 @@ ExecStart=/usr/bin/node dist/index.js
 Restart=always
 RestartSec=5
 Environment=NODE_ENV=production
-# DATABASE_URL dan ADMIN_JWT_SECRET dibaca dari /opt/forgebase/backend/.env
+# DATABASE_URL and ADMIN_JWT_SECRET are read from /opt/forgebase/backend/.env
 
 [Install]
 WantedBy=multi-user.target

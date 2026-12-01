@@ -1,58 +1,61 @@
-# ForgeBase demo deploy — forge.sbmedia.my.id
+# Deploying ForgeBase on a VPS
 
-Target: demo publik supaya pembeli bisa coba login, buat project, dan
-lihat dashboard tanpa install apa-apa. Semua gratis, tanpa layanan
-langganan.
+This guide covers a production install on a public server
+(Ubuntu, Node.js 20+, PostgreSQL 16). The repository also ships
+one-click options: `railway.json` for Railway and `render.yaml` for
+Render (see the root `README.md`).
 
-## Prasyarat
-- Satu server publik dengan IP publik (VPS apa saja). VM build saat ini
-  TIDAK punya IPv4 publik (hanya IPv6 + IP internal), jadi demo tidak
-  bisa di-host dari VM ini.
-- Domain sbmedia.my.id dikelola di murah.co.id (nameserver
-  ns3/ns4.murah.co.id).
+## Prerequisites
 
-## Langkah DNS (di panel murah.co.id)
-1. Buka DNS management untuk sbmedia.my.id.
-2. Buat / ubah record: `forge` A -> <IP publik server demo>.
-3. Tunggu propagasi, cek: `dig +short forge.sbmedia.my.id`
-   harus mengembalikan IP server demo, BUKAN 198.18.97.44.
-   Catatan 2026-12-01: saat ini dig mengembalikan 198.18.97.44 dan
-   curl https mengembalikan "200 Connection Established" dari proxy,
-   artinya record saat ini bukan ke server web sungguhan.
+- A server with a public IP address.
+- A domain or subdomain pointing at that server, for example
+  `forge.example.com`.
 
-## Langkah server (Ubuntu, Node 20+, Postgres 16)
+## DNS
+
+In your domain registrar's DNS panel, create an `A` record for your
+subdomain pointing at the server's public IP, then wait for
+propagation and verify it resolves to that IP.
+
+## Install on the server
+
 ```bash
-git clone <repo-pembeli>/forgebase.git
+git clone <repo-url>/forgebase.git
 cd forgebase
 sudo apt-get install -y postgresql postgresql-contrib caddy
-sudo -u postgres psql -c "CREATE USER forgebase WITH PASSWORD 'GANTI-INl';"
+sudo -u postgres psql -c "CREATE USER forgebase WITH PASSWORD 'change-this';"
 sudo -u postgres psql -c "CREATE DATABASE forgebase OWNER forgebase;"
-psql "postgresql://forgebase:GANTI-INl@localhost:5432/forgebase" \
+psql "postgresql://forgebase:change-this@localhost:5432/forgebase" \
   -f backend/migrations/001_init.sql
 cd backend
-cp .env.example .env   # WAJIB isi ADMIN_JWT_SECRET acak yang panjang
+cp .env.example .env   # set a long random ADMIN_JWT_SECRET
 npm install && npm run build
-# jalankan sebagai service, contoh dengan systemd (lihat deploy/forgebase.service)
+# Run as a service — see deploy/forgebase.service
 sudo systemctl enable --now forgebase
 cd ../dashboard && npm install && npm run build
 ```
 
-## Reverse proxy HTTPS (Caddy, gratis, auto TLS)
-Pakai `deploy/Caddyfile` di repo ini:
+## Reverse proxy and HTTPS (Caddy, free, automatic TLS)
+
+Use `deploy/Caddyfile` in this repository:
+
 ```bash
 sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
-Caddy akan menerbitkan sertifikat Let's Encrypt otomatis untuk
-forge.sbmedia.my.id setelah DNS mengarah ke server ini.
-Alternatif tanpa Caddy: `deploy/nginx.conf` (perlu certbot manual).
 
-## Backup (sebelum serah terima ke pembeli)
+Edit the domain in `deploy/Caddyfile` to match your subdomain first.
+Caddy issues a Let's Encrypt certificate automatically once DNS points
+at the server. Alternative without Caddy: `deploy/nginx.conf` (TLS
+certificates must be provisioned separately, for example with certbot).
+
+## Backup
+
 ```bash
-./scripts/backup.sh   # pg_dump + arsip data/storage/ -> backups/
+./scripts/backup.sh   # pg_dump + archive of data/storage/ -> backups/
 ```
 
-## Serah terima
-Setelah demo jalan, jangan lupa: ganti ADMIN_JWT_SECRET, ganti password
-admin demo, hapus data tes (`./backend/test-e2e.sh` membuat lalu
-menghapus project tesnya sendiri), lalu ikutkan TRANSFER.md.
+## Before handover
+
+Change `ADMIN_JWT_SECRET` and the admin password, and remove any test
+data. See `TRANSFER.md` for the handover checklist.

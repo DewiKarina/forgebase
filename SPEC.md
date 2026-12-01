@@ -2,7 +2,7 @@
 
 **What it is:** A self-hosted Backend-as-a-Service, a from-scratch Supabase alternative built to be **sold as a whole product** (buyer becomes full owner). Not a SaaS, not a template, not operated by the seller after sale.
 **Target buyer:** Global developers / small companies who want their own BaaS. Judged on function, priced in USD.
-**Demo domain:** `forge.sbmedia.my.id` (subdomain of `sbmedia.my.id`, owned by seller). On sale, buyer chooses: (1) take the subdomain/domain with it, or (2) bring their own domain — see `TRANSFER.md`.
+**Live domain:** `forge.sbmedia.my.id` (subdomain of `sbmedia.my.id`, owned by seller). On sale, buyer chooses: (1) take the subdomain/domain with it, or (2) bring their own domain — see `TRANSFER.md`.
 
 ## 1. Scope MVP (what must work end-to-end)
 

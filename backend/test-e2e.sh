@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ForgeBase backend E2E test (run from backend/ with server on :3000)
-# Usage: ./test-e2e.sh 2>&1 | tee ../docs/backend-e2e.md  (or run directly)
+# Usage: ./test-e2e.sh  (run from backend/ with the server on :3000)
 set -u
 BASE=http://localhost:3000
 LOG=/tmp/forgebase-e2e.log
@@ -121,7 +121,7 @@ run "curl -s -X POST $BASE/functions/v1/$REF -H \"Authorization: Bearer $ADMIN_T
 run "curl -s -X POST $BASE/functions/v1/$REF/count_todos -H \"apikey: $APIKEY\" -H 'Content-Type: application/json' -d '{}'"
 
 say "29. WebSocket realtime — subscribe, then INSERT must emit change"
-NODE_PATH=$PWD/node_modules FB_APIKEY="$APIKEY" node /tmp/forgebase-ws-test.js "$REF" 2>&1 | tee -a "$LOG"
+NODE_PATH=$PWD/node_modules FB_APIKEY="$APIKEY" node test-ws.js "$REF" 2>&1 | tee -a "$LOG"
 
 say "30. Cleanup: delete project"
 run "curl -s -w '\nHTTP %{http_code}\n' -X DELETE $BASE/projects/$REF -H \"Authorization: Bearer $ADMIN_TOKEN\""
