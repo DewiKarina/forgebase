@@ -1,7 +1,7 @@
 // ForgeBase dashboard API client — implements SPEC.md section 4 exactly.
 // Base URL from VITE_API_URL. Default is same-origin (empty string), so
 // the dashboard works wherever the backend serves it — localhost:3000 in
-// dev, or the Render URL in production. Set VITE_API_URL only when the
+// dev, or the live URL in production. Set VITE_API_URL only when the
 // API lives on a different origin.
 
 export const API_URL =

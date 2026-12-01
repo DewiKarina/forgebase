@@ -1,7 +1,8 @@
 /**
  * Seed the first admin account.
- * Usage:  ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=secret npm run seed
- * Defaults: admin@forgebase.local / changeme123 (change after first login).
+ * Usage:  ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=<strong-password> npm run seed
+ * Both variables are required — there is no default admin account, so a
+ * live site never ships with a publicly known login.
  */
 import { loadEnv } from "./env";
 import { pool, closeDb } from "./db";
@@ -10,11 +11,16 @@ import { hashPassword } from "./auth";
 loadEnv();
 
 async function main(): Promise<void> {
-  const email = process.env.ADMIN_EMAIL || "admin@forgebase.local";
-  const password = process.env.ADMIN_PASSWORD || "changeme123";
-  if (password.length < 8) {
+  const email = process.env.ADMIN_EMAIL;
+  const password = process.env.ADMIN_PASSWORD;
+  if (!email || !password) {
     // eslint-disable-next-line no-console
-    console.error("ADMIN_PASSWORD must be at least 8 characters");
+    console.error("ADMIN_EMAIL and ADMIN_PASSWORD are both required to seed an admin account.");
+    process.exit(1);
+  }
+  if (password.length < 12) {
+    // eslint-disable-next-line no-console
+    console.error("ADMIN_PASSWORD must be at least 12 characters");
     process.exit(1);
   }
   const existing = await pool.query("SELECT id FROM forge.admins WHERE email = $1", [email]);
