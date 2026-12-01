@@ -4,15 +4,18 @@
   "steps": {
     "install": {
       "commands": [
+        "pwd; ls -la",
         "cd backend && npm install",
         "cd dashboard && npm install"
-      ]
+      ],
+      "inputs": ["backend/**/*", "dashboard/**/*", "scripts/**/*", "railpack.json"]
     },
     "build": {
       "commands": [
         "cd backend && npm run build && node dist/migrate.js || true",
         "cd dashboard && npm run build"
-      ]
+      ],
+      "inputs": ["backend/**/*", "dashboard/**/*", "scripts/**/*", "railpack.json"]
     }
   },
   "deploy": {
