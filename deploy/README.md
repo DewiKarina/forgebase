@@ -49,6 +49,45 @@ Caddy issues a Let's Encrypt certificate automatically once DNS points
 at the server. Alternative without Caddy: `deploy/nginx.conf` (TLS
 certificates must be provisioned separately, for example with certbot).
 
+## Custom domain (6.2)
+
+ForgeBase is a self-hosted single-server product, so the custom domain
+is the instance's domain, not a per-project setting:
+
+1. In your registrar's DNS panel, create an `A` record (and `AAAA` for
+   IPv6) for your subdomain pointing at the server's public IP, and
+   wait for propagation.
+2. Set `DOMAIN=forge.example.com` in `backend/.env` (no scheme). The
+   backend reports it in `GET /health` (`domain` field) and
+   `GET /api/v1/instance`, and uses it to build public URLs (auth
+   email links) when `PUBLIC_URL` / `FRONTEND_URL` are unset.
+3. Use the same domain in the reverse proxy: `deploy/Caddyfile` reads
+   it from the `DOMAIN` environment variable (set it on the Caddy
+   service with `sudo systemctl edit caddy`), and `deploy/nginx.conf`
+   has the domain as `server_name` — replace the placeholder there.
+4. Caddy issues the TLS certificate automatically once DNS points at
+   the server; with nginx, run certbot (see the comments in
+   `deploy/nginx.conf`).
+
+What is NOT proven by this repository: real DNS propagation and a real
+public TLS certificate can only be verified on a live server with a
+real domain — the E2E suite only proves locally that a
+`DOMAIN`-configured instance answers on that host name and reflects
+the domain in its responses.
+
+## SSL enforcement (6.4)
+
+Set `FORCE_HTTPS=true` in `backend/.env` to make the backend itself
+redirect plain-HTTP requests to HTTPS (301, same host and path) and
+send a `Strict-Transport-Security: max-age=31536000; includeSubDomains`
+header on every response. It honours `X-Forwarded-Proto`, so behind
+Caddy/nginx TLS termination (where the proxy sets
+`X-Forwarded-Proto: https`) it does not redirect again. Default is
+off — a bare backend on localhost must not redirect. The matching
+proxy-side config (HSTS header in Caddy, 80 → 443 redirect + HSTS in
+nginx) is in `deploy/Caddyfile` and `deploy/nginx.conf`; enable both
+sides together.
+
 ## Persistent storage
 
 Storage files live on local disk (`STORAGE_DIR`, default

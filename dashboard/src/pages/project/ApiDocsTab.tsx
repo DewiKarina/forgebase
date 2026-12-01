@@ -1,6 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
-import { API_URL, api, saveProjectKeys, type Project } from '../../lib/api';
-import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
+import { API_URL, api, getAdminToken, saveProjectKeys, type Project } from '../../lib/api';
+import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
+
+// 8.4 Try-it-out: a small catalog of the documented endpoints. Every
+// "Send" below issues a REAL request to the live backend with the real
+// project API key (or admin JWT where the endpoint needs it) and shows
+// the real HTTP status + response body — nothing is faked.
+type TryAuth = 'apikey' | 'admin' | 'none';
+interface TryEndpoint {
+  id: string;
+  label: string;
+  method: 'GET' | 'POST';
+  path: string; // {table} / {slug} placeholders, filled from the form
+  auth: TryAuth;
+  bodyLabel?: string;
+  bodyPlaceholder?: string;
+  needsTable?: boolean;
+  needsSlug?: boolean;
+}
+const TRY_ENDPOINTS: TryEndpoint[] = [
+  { id: 'list-tables', label: 'List tables', method: 'GET', path: '/api/v1/{ref}/tables', auth: 'admin' },
+  { id: 'list-rows', label: 'List rows', method: 'GET', path: '/api/v1/{ref}/tables/{table}?limit=20', auth: 'apikey', needsTable: true },
+  { id: 'insert-row', label: 'Insert a row', method: 'POST', path: '/api/v1/{ref}/tables/{table}', auth: 'apikey', needsTable: true, bodyLabel: 'Row (JSON)', bodyPlaceholder: '{"title":"Hello"}' },
+  { id: 'signup', label: 'Sign up an end-user', method: 'POST', path: '/auth/{ref}/signup', auth: 'none', bodyLabel: 'Credentials (JSON)', bodyPlaceholder: '{"email":"user@example.com","password":"secret123"}' },
+  { id: 'list-users', label: 'List end-users', method: 'GET', path: '/auth/{ref}/users?limit=20', auth: 'admin' },
+  { id: 'invoke-function', label: 'Invoke an edge function', method: 'POST', path: '/functions/v1/{ref}/{slug}', auth: 'apikey', needsSlug: true, bodyLabel: 'Input (JSON)', bodyPlaceholder: '{}' },
+  { id: 'list-buckets', label: 'List storage buckets', method: 'GET', path: '/storage/v1/{ref}/buckets', auth: 'admin' },
+];
 
 export default function ApiDocsTab({
   project,
@@ -19,6 +45,62 @@ export default function ApiDocsTab({
   const [keysLoading, setKeysLoading] = useState(false);
   const [keysError, setKeysError] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
+
+  // 8.4 Try-it-out state.
+  const [tryId, setTryId] = useState(TRY_ENDPOINTS[1].id);
+  const [tryTable, setTryTable] = useState('posts');
+  const [trySlug, setTrySlug] = useState('hello');
+  const [tryBody, setTryBody] = useState('{"title":"Hello"}');
+  const [tryResult, setTryResult] = useState<{ status: number; body: string } | null>(null);
+  const [tryError, setTryError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const tryEndpoint = TRY_ENDPOINTS.find((e) => e.id === tryId) ?? TRY_ENDPOINTS[0];
+
+  async function sendTryIt() {
+    setSending(true);
+    setTryError(null);
+    setTryResult(null);
+    try {
+      let body: unknown;
+      if (tryEndpoint.method === 'POST') {
+        try {
+          body = tryBody.trim() ? JSON.parse(tryBody) : {};
+        } catch {
+          throw new Error('Request body must be valid JSON');
+        }
+      }
+      const path = tryEndpoint.path
+        .replace('{ref}', project.ref)
+        .replace('{table}', encodeURIComponent(tryTable.trim()))
+        .replace('{slug}', encodeURIComponent(trySlug.trim()));
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (tryEndpoint.auth === 'apikey') {
+        if (!apiKey) throw new Error('This endpoint needs the project API key — fetch or paste it above first.');
+        headers['apikey'] = apiKey;
+      } else if (tryEndpoint.auth === 'admin') {
+        const token = getAdminToken();
+        if (!token) throw new Error('This endpoint needs your admin session — log in again.');
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      const res = await fetch(`${API_URL}${path}`, {
+        method: tryEndpoint.method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let pretty = text;
+      try {
+        pretty = JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        /* keep raw text */
+      }
+      setTryResult({ status: res.status, body: pretty });
+    } catch (err) {
+      setTryError(err instanceof Error ? err.message : 'Request failed');
+    } finally {
+      setSending(false);
+    }
+  }
 
   // Keys are retrievable from the server (GET /projects/:ref/keys), so a
   // project created elsewhere still shows its keys here.
@@ -184,6 +266,79 @@ curl -X POST -H "Content-Type: application/json" \\
           </div>
         </Card>
       )}
+
+      <Card>
+        <h2 className="mb-1 text-sm font-semibold text-zinc-100">Try it out</h2>
+        <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+          Send a real request to the live backend with this project's key and see the
+          real status + response. API-key endpoints use the key above; admin endpoints
+          use your admin session.
+        </p>
+        <div className="space-y-3">
+          <div>
+            <label className={labelCls} htmlFor="try-endpoint">Endpoint</label>
+            <Select
+              id="try-endpoint"
+              value={tryId}
+              onChange={(e) => {
+                const next = TRY_ENDPOINTS.find((x) => x.id === e.target.value) ?? TRY_ENDPOINTS[0];
+                setTryId(next.id);
+                if (next.bodyPlaceholder) setTryBody(next.bodyPlaceholder);
+                setTryResult(null);
+                setTryError(null);
+              }}
+            >
+              {TRY_ENDPOINTS.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.method} — {e.label}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <p className="font-mono text-xs text-zinc-400">
+            {tryEndpoint.method}{' '}
+            {tryEndpoint.path.replace('{ref}', project.ref)}
+            <span className="ml-2 text-zinc-500">
+              · auth: {tryEndpoint.auth === 'apikey' ? 'project API key' : tryEndpoint.auth === 'admin' ? 'admin JWT' : 'none'}
+            </span>
+          </p>
+          {tryEndpoint.needsTable && (
+            <div>
+              <label className={labelCls} htmlFor="try-table">Table</label>
+              <Input id="try-table" value={tryTable} onChange={(e) => setTryTable(e.target.value)} placeholder="posts" />
+            </div>
+          )}
+          {tryEndpoint.needsSlug && (
+            <div>
+              <label className={labelCls} htmlFor="try-slug">Function slug</label>
+              <Input id="try-slug" value={trySlug} onChange={(e) => setTrySlug(e.target.value)} placeholder="hello" />
+            </div>
+          )}
+          {tryEndpoint.method === 'POST' && (
+            <div>
+              <label className={labelCls} htmlFor="try-body">{tryEndpoint.bodyLabel ?? 'Body (JSON)'}</label>
+              <Textarea id="try-body" rows={4} value={tryBody} onChange={(e) => setTryBody(e.target.value)} />
+            </div>
+          )}
+          <ErrorBox error={tryError} />
+          <Button onClick={sendTryIt} disabled={sending}>
+            {sending ? 'Sending…' : `Send ${tryEndpoint.method} request`}
+          </Button>
+          {tryResult && (
+            <div>
+              <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                Response — HTTP {tryResult.status}
+                {tryResult.status >= 200 && tryResult.status < 300 ? (
+                  <span className="ml-2 text-emerald-300">success</span>
+                ) : (
+                  <span className="ml-2 text-red-300">error</span>
+                )}
+              </p>
+              <CodeBlock code={tryResult.body} lang="json" />
+            </div>
+          )}
+        </div>
+      </Card>
 
       <Card>
         <div className="mb-3 flex items-center justify-between">

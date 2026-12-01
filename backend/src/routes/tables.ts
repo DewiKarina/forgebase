@@ -17,17 +17,14 @@ import {
 } from "../util";
 import { broadcast } from "../realtime";
 import { checkPolicy, policyFilterWhere } from "./policies";
+import {
+  fireWebhooks,
+  checkColumnWrite,
+  deniedReadColumns,
+  stripDeniedColumns,
+  pgTypeFor,
+} from "./dbExtras";
 import { logAudit } from "./audit";
-
-const PG_TYPE: Record<string, string> = {
-  text: "text",
-  integer: "integer",
-  real: "double precision",
-  boolean: "boolean",
-  timestamp: "timestamptz",
-  jsonb: "jsonb",
-  uuid: "uuid",
-};
 
 const FK_ON_DELETE_SQL: Record<string, string> = {
   cascade: "CASCADE",
@@ -113,7 +110,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     await validateReferences(ref, columns);
 
     const colSql = columns
-      .map((c) => `${qi(c.name)} ${PG_TYPE[c.type]}${c.nullable === false ? " NOT NULL" : ""}`)
+      .map((c) => `${qi(c.name)} ${pgTypeFor(c)}${c.nullable === false ? " NOT NULL" : ""}`)
       .join(", ");
     const fkSql = columns
       .filter((c) => c.references)
@@ -222,7 +219,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     // same transaction.
     const addColSql =
       `ALTER TABLE ${qi(schema(ref))}.${qi(table)} ADD COLUMN ${qi(col.name)} ` +
-      `${PG_TYPE[col.type]}${col.nullable === false ? " NOT NULL" : ""}`;
+      `${pgTypeFor(col)}${col.nullable === false ? " NOT NULL" : ""}`;
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -322,12 +319,27 @@ export function registerTableRoutes(app: FastifyInstance): void {
     const where: string[] = [];
     const params: unknown[] = [];
     for (const [key, raw] of Object.entries(q)) {
-      if (["limit", "offset", "order", "select"].includes(key)) continue;
+      if (["limit", "offset", "order", "select", "search"].includes(key)) continue;
       if (!colNames.has(key)) throw badRequest(`unknown filter column: ${key}`);
       if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
       const { op, value } = parseFilter(raw);
       params.push(value);
       where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
+    }
+    // search=: server-side substring search across every column (ILIKE
+    // on the text cast). % and _ in the term are escaped so they match
+    // literally; combined with the per-column filters above via AND.
+    if (typeof q.search === "string" && q.search.trim()) {
+      const term = q.search
+        .replace(/\\/g, "\\\\")
+        .replace(/%/g, "\\%")
+        .replace(/_/g, "\\_");
+      params.push(`%${term}%`);
+      const idx = params.length;
+      const searchCols = [...colNames].map(
+        (c) => `${qi(c)}::text ILIKE $${idx} ESCAPE '\\'`,
+      );
+      where.push(`(${searchCols.join(" OR ")})`);
     }
     // Row-level policy filter (anon/authenticated only; service bypasses).
     const policyWhere = await policyFilterWhere(ref, table, role, "select", params);
@@ -340,7 +352,10 @@ export function registerTableRoutes(app: FastifyInstance): void {
       `SELECT ${selectSql} FROM ${tbl} ${whereSql} ${orderSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
     );
-    return { data: rowsRes.rows, count: countRes.rows[0].c };
+    // Column privileges: a role denied read on a column gets results
+    // without that column (service role bypasses).
+    const denied = await deniedReadColumns(ref, table, role);
+    return { data: stripDeniedColumns(rowsRes.rows, denied), count: countRes.rows[0].c };
   });
 
   // POST /api/v1/:ref/tables/:table (api key) -> row
@@ -351,6 +366,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     await checkPolicy(ref, table, role, "insert", body);
+    await checkColumnWrite(ref, table, role, Object.keys(body));
     const byName = new Map(cols.map((c) => [c.name, c]));
     const names: string[] = [];
     const values: unknown[] = [];
@@ -377,6 +393,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     }
     const row = rows[0];
     broadcast({ project: ref, table, event: "INSERT", row }); // fallback emit
+    void fireWebhooks(ref, table, "INSERT", row, null);
     return reply.code(201).send(row);
   });
 
@@ -397,6 +414,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
       sets.push(`${qi(key)} = $${params.length}`);
     }
     if (sets.length === 0) throw badRequest("no fields to update");
+    await checkColumnWrite(ref, table, role, Object.keys(body));
     const where = buildWhere(req.query as Record<string, string | undefined>, cols, params);
     // Row-level policy: every row about to be updated must pass the filter.
     // Build the WHERE clause a second time with a fresh params array for
@@ -409,6 +427,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
       checkWhere.params,
     );
     for (const row of target.rows) await checkPolicy(ref, table, role, "update", row);
+    const oldById = new Map(target.rows.map((r) => [String(r.id), r]));
     const sql = `UPDATE ${qi(schema(ref))}.${qi(table)} SET ${sets.join(", ")} ${where.sql} RETURNING *`;
     let rows: Record<string, unknown>[];
     try {
@@ -416,7 +435,10 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    for (const row of rows) broadcast({ project: ref, table, event: "UPDATE", row });
+    for (const row of rows) {
+      broadcast({ project: ref, table, event: "UPDATE", row });
+      void fireWebhooks(ref, table, "UPDATE", row, oldById.get(String(row.id)) ?? null);
+    }
     return rows;
   });
 
@@ -442,8 +464,10 @@ export function registerTableRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    for (const row of rows)
+    for (const row of rows) {
       broadcast({ project: ref, table, event: "DELETE", row: null, old_row: row });
+      void fireWebhooks(ref, table, "DELETE", null, row);
+    }
     return { deleted: rows.length };
   });
 }

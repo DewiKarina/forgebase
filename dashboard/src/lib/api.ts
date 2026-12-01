@@ -170,10 +170,12 @@ export interface ForeignKeyRef {
 
 export interface TableColumn {
   name: string;
-  type: 'text' | 'integer' | 'real' | 'boolean' | 'timestamp' | 'jsonb' | 'uuid';
+  type: 'text' | 'integer' | 'real' | 'boolean' | 'timestamp' | 'jsonb' | 'uuid' | 'vector';
   nullable?: boolean;
   primary?: boolean;
   references?: ForeignKeyRef;
+  /** Vector dimensions (only for type 'vector'; 1–2000, default 3). */
+  dimensions?: number;
 }
 export interface TableDef {
   name: string;
@@ -200,10 +202,162 @@ export interface StorageFile {
   url?: string;
 }
 
+export interface StoragePolicy {
+  id: string;
+  project_ref?: string;
+  bucket: string;
+  role: 'anon' | 'authenticated';
+  can_read: boolean;
+  can_write: boolean;
+  created_at?: string;
+}
+export interface SignedUrl {
+  signed_url: string;
+  url: string;
+  bucket: string;
+  path: string;
+  expires_in: number;
+  expires_at: string;
+}
+export interface ResumableInit {
+  upload_id: string;
+  bucket: string;
+  path: string;
+  total_size: number;
+  total_chunks: number;
+  chunk_size: number;
+  mime: string;
+}
 export interface EndUser {
   id?: string;
   email: string;
   created_at?: string;
+}
+
+export interface UsageResponse {
+  project_ref: string;
+  days: number;
+  generated_at: string;
+  tables: { name: string; rows: number | null }[];
+  table_count: number;
+  total_rows: number;
+  storage: { files: number; bytes_db: number; bytes_disk: number };
+  functions: { total_invocations: number; by_function: { slug: string; invocations: number }[] };
+  end_users: number;
+  audit_writes: number;
+  requests: {
+    total: number;
+    by_group: Record<string, number>;
+    by_day: { day: string; route_group: string; requests: number }[];
+  };
+}
+
+export interface AdvisorFinding {
+  id: string;
+  check: string;
+  severity: 'warning' | 'info';
+  title: string;
+  detail: string;
+  object_type: string;
+  object_name: string;
+}
+
+export interface LogDrain {
+  id: string;
+  project_ref: string;
+  url: string;
+  secret_header_name: string | null;
+  has_secret_header: boolean;
+  active: boolean;
+  created_at?: string;
+}
+
+export interface LogDrainDelivery {
+  id: string;
+  event: string;
+  http_status: number | null;
+  error: string | null;
+  created_at: string;
+}
+
+export interface AdminApiToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_at?: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AdminApiTokenCreated extends AdminApiToken {
+  token: string;
+}
+
+export interface ProjectBackup {
+  id: string;
+  project_ref: string;
+  size_bytes: number | string;
+  db_bytes: number | string;
+  storage_bytes: number | string;
+  file_count: number;
+  table_count: number;
+  created_at?: string;
+}
+
+// ---- Platform part B (6.12 organizations, 6.11 teams, 6.3 IP allowlist, 6.2/6.4 instance) ----
+
+export type OrgRole = 'owner' | 'admin' | 'viewer';
+
+export interface Organization {
+  id: string;
+  name: string;
+  slug: string;
+  owner_admin_id: string;
+  role: OrgRole;
+  project_count: number;
+  created_at?: string;
+}
+
+export interface OrgMember {
+  admin_id: string;
+  email: string;
+  role: OrgRole;
+  created_at?: string;
+}
+
+export interface OrgProject {
+  id: string;
+  ref: string;
+  name: string;
+  created_at?: string;
+}
+
+export interface OrganizationDetail extends Organization {
+  members: OrgMember[];
+  projects: OrgProject[];
+}
+
+export interface IpAllowlistEntry {
+  id: string;
+  cidr: string;
+  created_at?: string;
+}
+
+// 8.7 Per-project settings (GET/PUT /api/v1/:ref/settings). Every field
+// is enforced server-side; see SPEC.md.
+export interface ProjectSettings {
+  allow_signup: boolean;
+  password_min_length: number;
+  max_upload_bytes: number | null;
+  default_bucket_public: boolean;
+}
+
+export interface InstanceInfo {
+  service: string;
+  version: string;
+  domain: string | null;
+  force_https: boolean;
+  mcp_endpoint: string;
 }
 
 export const COLUMN_TYPES: TableColumn['type'][] = [
@@ -214,4 +368,5 @@ export const COLUMN_TYPES: TableColumn['type'][] = [
   'timestamp',
   'jsonb',
   'uuid',
+  'vector',
 ];

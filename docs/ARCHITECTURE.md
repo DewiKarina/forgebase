@@ -91,10 +91,13 @@ still arrive.
 
 Functions are deployed per project as a JavaScript function body stored
 in PostgreSQL and invoked over HTTP. They run in a Node `vm` sandbox
-with a 5-second timeout and no `require`. The only network access is
-`fetch` to the project's own database API, with the API key injected.
-The function body receives `input` (the request JSON body) and `ctx`
-(`ctx.project`, `ctx.baseUrl`) and returns JSON.
+with a 30-second timeout (`EDGE_FUNCTION_TIMEOUT_MS`) and no `require`.
+`fetch` can call the project's own database API, with the API key
+injected, and any public http(s) URL. External targets are SSRF-checked
+first (see `backend/src/ssrf.ts`): the hostname must resolve to public
+IPs only, and every redirect hop is re-checked. The function body
+receives `input` (the request JSON body) and `ctx`
+(`ctx.project`, `ctx.baseUrl`, `ctx.secrets`) and returns JSON.
 
 ## Dashboard
 

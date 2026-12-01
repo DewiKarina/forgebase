@@ -1,7 +1,7 @@
 // Project overview: keys (copy + rotate), per-table row counts, quick stats.
 
 import { useCallback, useEffect, useState } from 'react';
-import { api, saveProjectKeys, type TableDef } from '../../lib/api';
+import { api, saveProjectKeys, type TableDef, type UsageResponse } from '../../lib/api';
 import { navigate, projectUrl } from '../../lib/router';
 import { Button, Card, CopyButton, ErrorBox, Spinner } from '../../components/ui';
 import type { ProjectPageProps } from './ProjectLayout';
@@ -18,6 +18,7 @@ export default function ProjectOverview({ project, apiKey, anonKey, onKeysSaved 
   const [bucketsCount, setBucketsCount] = useState<number | null>(null);
   const [functionsCount, setFunctionsCount] = useState<number | null>(null);
   const [secretsCount, setSecretsCount] = useState<number | null>(null);
+  const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
@@ -61,6 +62,9 @@ export default function ProjectOverview({ project, apiKey, anonKey, onKeysSaved 
       .catch(() => undefined);
     api<{ key: string }[]>(`/api/v1/${project.ref}/secrets`)
       .then((s) => setSecretsCount(s.length))
+      .catch(() => undefined);
+    api<UsageResponse>(`/api/v1/${project.ref}/usage?days=30`)
+      .then(setUsage)
       .catch(() => undefined);
     setLoading(false);
   }, [project.ref, apiKey]);
@@ -157,6 +161,41 @@ export default function ProjectOverview({ project, apiKey, anonKey, onKeysSaved 
           stop working too. Keys are fetched from the server, so they are available even if this
           browser never created the project.
         </p>
+      </Card>
+
+      <Card>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-zinc-100">Usage (last 30 days)</h2>
+          <Button variant="secondary" onClick={() => navigate(projectUrl(project.ref, 'usage'))}>
+            Full usage
+          </Button>
+        </div>
+        {usage === null ? (
+          <p className="text-sm text-zinc-400">Usage data unavailable.</p>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 text-sm">
+            <div>
+              <p className="text-xs uppercase tracking-wide text-zinc-400">Requests</p>
+              <p className="mt-1 text-2xl font-semibold text-zinc-50">{usage.requests.total}</p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wide text-zinc-400">Total rows</p>
+              <p className="mt-1 text-2xl font-semibold text-zinc-50">{usage.total_rows}</p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wide text-zinc-400">Storage on disk</p>
+              <p className="mt-1 text-2xl font-semibold text-zinc-50">
+                {(usage.storage.bytes_disk / 1024).toFixed(1)} KB
+              </p>
+              <p className="text-xs text-zinc-500">{usage.storage.files} file(s)</p>
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-wide text-zinc-400">Function invocations</p>
+              <p className="mt-1 text-2xl font-semibold text-zinc-50">{usage.functions.total_invocations}</p>
+              <p className="text-xs text-zinc-500">{usage.end_users} end-user(s)</p>
+            </div>
+          </div>
+        )}
       </Card>
 
       <Card>

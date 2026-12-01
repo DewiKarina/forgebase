@@ -1,6 +1,26 @@
-forge.sbmedia.my.id {
+# ForgeBase behind Caddy (recommended: free automatic HTTPS).
+#
+# The domain comes from the DOMAIN environment variable, the same value
+# the backend reads (DOMAIN in backend/.env, reported by GET /health
+# and GET /api/v1/instance). Set it on the Caddy service, for example:
+#
+#   sudo systemctl edit caddy
+#   # [Service]
+#   # Environment=DOMAIN=forge.example.com
+#
+# then `sudo systemctl reload caddy`. Caddy issues a Let's Encrypt
+# certificate automatically once the domain's DNS points at this
+# server (A/AAAA record -> server IP). If DOMAIN is unset, the
+# placeholder below is used — replace it with your real domain.
+#
+# HSTS is sent by Caddy here; the backend also sends it when
+# FORCE_HTTPS=true (backend/.env). Behind this proxy the backend sees
+# X-Forwarded-Proto: https, so FORCE_HTTPS never double-redirects.
+
+{$DOMAIN:forge.example.com} {
 	reverse_proxy localhost:3000
 	encode gzip
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	log {
 		output file /var/log/caddy/forgebase.log
 	}

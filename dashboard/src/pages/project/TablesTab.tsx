@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, COLUMN_TYPES, type TableColumn, type TableDef, type RowsResponse } from '../../lib/api';
 import { Button, Card, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
 
@@ -11,6 +11,34 @@ interface Policy {
   allowed: boolean;
   filter_column: string | null;
   filter_value: string | null;
+}
+
+interface IndexRow {
+  name: string;
+  definition: string;
+  unique: boolean;
+}
+
+interface TriggerRow {
+  name: string;
+  timing: string;
+  events: string[];
+  function_name: string;
+}
+
+interface RpcFunctionRow {
+  name: string;
+  args: { name: string; type: string }[];
+  returns: string;
+  language: string;
+}
+
+interface ColumnPrivilege {
+  id: string;
+  column_name: string;
+  role: 'anon' | 'authenticated';
+  can_read: boolean;
+  can_write: boolean;
 }
 
 const POLICY_OPERATIONS: Policy['operation'][] = ['select', 'insert', 'update', 'delete'];
@@ -42,6 +70,28 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
   const [rowsCount, setRowsCount] = useState(0);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [rowsError, setRowsError] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 20;
+
+  // 8.2 Spreadsheet view: server-side search / filter / sort. Every
+  // query below is sent to the row-list endpoint — the UI never filters
+  // a fetched page client-side and pretends it searched the table.
+  const [searchInput, setSearchInput] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [filterCol, setFilterCol] = useState('');
+  const [filterOp, setFilterOp] = useState('eq');
+  const [filterVal, setFilterVal] = useState('');
+  const [sortCol, setSortCol] = useState('');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+
+  // 8.2 Inline row edit: click a cell to edit it in place; Enter saves
+  // via PATCH ?id=eq.<id>, Escape cancels. Errors are shown, not swallowed.
+  const [editingCell, setEditingCell] = useState<{ id: string; column: string } | null>(null);
+  const [editValue, setEditValue] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingCell, setSavingCell] = useState(false);
+  // Enter and blur can both fire for one edit — dedupe the PATCH.
+  const saveInFlight = useRef(false);
 
   // Create-table form. NOTE: the backend auto-adds `id` (uuid) and
   // `created_at` columns and rejects a user column named `id`
@@ -61,6 +111,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
   // ALTER TABLE: add / drop a column on the selected table.
   const [addColName, setAddColName] = useState('');
   const [addColType, setAddColType] = useState<TableColumn['type']>('text');
+  const [addColDimensions, setAddColDimensions] = useState(3);
   const [addColNullable, setAddColNullable] = useState(true);
   const [addColFk, setAddColFk] = useState(false);
   const [addColFkTable, setAddColFkTable] = useState('');
@@ -79,6 +130,173 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
   const [policyFilterCol, setPolicyFilterCol] = useState('');
   const [policyFilterVal, setPolicyFilterVal] = useState('');
   const [savingPolicy, setSavingPolicy] = useState(false);
+
+  // Vector columns are only offered when the vector extension is enabled
+  // on the server (Extensions page). Without it, creating a vector column
+  // would fail server-side with an honest 400.
+  const [vectorEnabled, setVectorEnabled] = useState(false);
+  useEffect(() => {
+    api<{ name: string; installed: boolean }[]>('/api/v1/extensions')
+      .then((list) => setVectorEnabled(list.some((e) => e.name === 'vector' && e.installed)))
+      .catch(() => setVectorEnabled(false));
+  }, []);
+  const typeOptions = vectorEnabled ? COLUMN_TYPES : COLUMN_TYPES.filter((t) => t !== 'vector');
+
+  // Indexes for the selected table.
+  const [indexes, setIndexes] = useState<IndexRow[]>([]);
+  const [indexesError, setIndexesError] = useState<string | null>(null);
+  const [idxCols, setIdxCols] = useState<string[]>([]);
+  const [idxUnique, setIdxUnique] = useState(false);
+  const [idxMethod, setIdxMethod] = useState<'btree' | 'hash' | 'gin'>('btree');
+  const [creatingIdx, setCreatingIdx] = useState(false);
+
+  // Triggers for the selected table (+ RPC functions that return trigger).
+  const [triggers, setTriggers] = useState<TriggerRow[]>([]);
+  const [triggersError, setTriggersError] = useState<string | null>(null);
+  const [rpcFunctions, setRpcFunctions] = useState<RpcFunctionRow[]>([]);
+  const [trgName, setTrgName] = useState('');
+  const [trgTiming, setTrgTiming] = useState<'BEFORE' | 'AFTER'>('AFTER');
+  const [trgEvents, setTrgEvents] = useState<string[]>(['INSERT']);
+  const [trgFunction, setTrgFunction] = useState('');
+  const [creatingTrg, setCreatingTrg] = useState(false);
+
+  // Column privileges for the selected table.
+  const [colPrivs, setColPrivs] = useState<ColumnPrivilege[]>([]);
+  const [colPrivsError, setColPrivsError] = useState<string | null>(null);
+  const [privColumn, setPrivColumn] = useState('');
+  const [privRole, setPrivRole] = useState<'anon' | 'authenticated'>('anon');
+  const [privCanRead, setPrivCanRead] = useState(false);
+  const [privCanWrite, setPrivCanWrite] = useState(true);
+  const [savingPriv, setSavingPriv] = useState(false);
+
+  const loadIndexes = useCallback(async () => {
+    if (!selected) return;
+    setIndexesError(null);
+    try {
+      setIndexes(await api<IndexRow[]>(`/api/v1/${ref}/tables/${selected}/indexes`));
+    } catch (err) {
+      setIndexesError(err instanceof Error ? err.message : 'Failed to load indexes');
+    }
+  }, [ref, selected]);
+
+  const loadTriggers = useCallback(async () => {
+    if (!selected) return;
+    setTriggersError(null);
+    try {
+      setTriggers(await api<TriggerRow[]>(`/api/v1/${ref}/tables/${selected}/triggers`));
+      setRpcFunctions(await api<RpcFunctionRow[]>(`/api/v1/${ref}/rpc`));
+    } catch (err) {
+      setTriggersError(err instanceof Error ? err.message : 'Failed to load triggers');
+    }
+  }, [ref, selected]);
+
+  const loadColPrivs = useCallback(async () => {
+    if (!selected) return;
+    setColPrivsError(null);
+    try {
+      setColPrivs(await api<ColumnPrivilege[]>(`/api/v1/${ref}/tables/${selected}/column-privileges`));
+    } catch (err) {
+      setColPrivsError(err instanceof Error ? err.message : 'Failed to load column privileges');
+    }
+  }, [ref, selected]);
+
+  useEffect(() => {
+    if (selected) {
+      loadIndexes();
+      loadTriggers();
+      loadColPrivs();
+      setIdxCols([]);
+      setTrgFunction('');
+    }
+  }, [selected, loadIndexes, loadTriggers, loadColPrivs]);
+
+  async function createIndex(e: FormEvent) {
+    e.preventDefault();
+    if (!selected || idxCols.length === 0) return;
+    setCreatingIdx(true);
+    setIndexesError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/indexes`, {
+        method: 'POST',
+        body: { columns: idxCols, unique: idxUnique, method: idxMethod },
+      });
+      setIdxCols([]);
+      await loadIndexes();
+    } catch (err) {
+      setIndexesError(err instanceof Error ? err.message : 'Failed to create index');
+    } finally {
+      setCreatingIdx(false);
+    }
+  }
+
+  async function dropIndex(name: string) {
+    if (!selected) return;
+    if (!window.confirm(`Drop index "${name}"?`)) return;
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/indexes/${name}`, { method: 'DELETE' });
+      await loadIndexes();
+    } catch (err) {
+      setIndexesError(err instanceof Error ? err.message : 'Failed to drop index');
+    }
+  }
+
+  async function createTrigger(e: FormEvent) {
+    e.preventDefault();
+    if (!selected || !trgName.trim() || !trgFunction || trgEvents.length === 0) return;
+    setCreatingTrg(true);
+    setTriggersError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/triggers`, {
+        method: 'POST',
+        body: { name: trgName.trim(), timing: trgTiming, events: trgEvents, function_name: trgFunction },
+      });
+      setTrgName('');
+      await loadTriggers();
+    } catch (err) {
+      setTriggersError(err instanceof Error ? err.message : 'Failed to create trigger');
+    } finally {
+      setCreatingTrg(false);
+    }
+  }
+
+  async function dropTrigger(name: string) {
+    if (!selected) return;
+    if (!window.confirm(`Drop trigger "${name}"?`)) return;
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/triggers/${name}`, { method: 'DELETE' });
+      await loadTriggers();
+    } catch (err) {
+      setTriggersError(err instanceof Error ? err.message : 'Failed to drop trigger');
+    }
+  }
+
+  async function saveColPriv(e: FormEvent) {
+    e.preventDefault();
+    if (!selected || !privColumn) return;
+    setSavingPriv(true);
+    setColPrivsError(null);
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/column-privileges`, {
+        method: 'POST',
+        body: { column: privColumn, role: privRole, can_read: privCanRead, can_write: privCanWrite },
+      });
+      await loadColPrivs();
+    } catch (err) {
+      setColPrivsError(err instanceof Error ? err.message : 'Failed to save column privilege');
+    } finally {
+      setSavingPriv(false);
+    }
+  }
+
+  async function deleteColPriv(id: string) {
+    if (!selected) return;
+    try {
+      await api(`/api/v1/${ref}/tables/${selected}/column-privileges/${id}`, { method: 'DELETE' });
+      await loadColPrivs();
+    } catch (err) {
+      setColPrivsError(err instanceof Error ? err.message : 'Failed to delete column privilege');
+    }
+  }
 
   const loadPolicies = useCallback(async () => {
     if (!selected) return;
@@ -161,7 +379,15 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
     setRowsLoading(true);
     setRowsError(null);
     try {
-      const res = await api<RowsResponse>(`/api/v1/${ref}/tables/${selected}?limit=20&offset=0`, {
+      const params = new URLSearchParams();
+      params.set('limit', String(PAGE_SIZE));
+      params.set('offset', String(page * PAGE_SIZE));
+      if (appliedSearch.trim()) params.set('search', appliedSearch.trim());
+      if (filterCol && filterVal !== '') {
+        params.set(filterCol, `${filterOp}.${filterVal}`);
+      }
+      if (sortCol) params.set('order', `${sortCol}.${sortDir}`);
+      const res = await api<RowsResponse>(`/api/v1/${ref}/tables/${selected}?${params.toString()}`, {
         apiKey,
         admin: false,
       });
@@ -172,14 +398,24 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
     } finally {
       setRowsLoading(false);
     }
-  }, [ref, selected, apiKey]);
+  }, [ref, selected, apiKey, appliedSearch, filterCol, filterOp, filterVal, sortCol, sortDir, page]);
+
+  // Reset the spreadsheet view when the selected table changes.
+  useEffect(() => {
+    if (!selected) return;
+    setRows([]);
+    setRowValues({});
+    setPage(0);
+    setSearchInput('');
+    setAppliedSearch('');
+    setFilterCol('');
+    setFilterVal('');
+    setSortCol('');
+    setEditingCell(null);
+  }, [selected]);
 
   useEffect(() => {
-    if (selected) {
-      setRows([]);
-      setRowValues({});
-      loadRows();
-    }
+    if (selected) loadRows();
   }, [selected, loadRows]);
 
   async function createTable(e: FormEvent) {
@@ -241,6 +477,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
         name: addColName.trim(),
         type: addColType,
         nullable: addColNullable,
+        ...(addColType === 'vector' ? { dimensions: addColDimensions } : {}),
       };
       if (addColFk && addColFkTable) {
         body.references = { table: addColFkTable, column: addColFkColumn.trim() || 'id', onDelete: addColFkOnDelete };
@@ -297,6 +534,68 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
     }
   }
 
+  async function saveCell(row: Record<string, unknown>, column: string, raw: string) {
+    if (!selectedTable || !apiKey) return;
+    if (saveInFlight.current) return;
+    const colDef = selectedTable.columns.find((c) => c.name === column);
+    if (!colDef) return;
+    const idVal = row['id'];
+    if (idVal === undefined || idVal === null) {
+      setEditError('This row has no `id`, so it cannot be updated.');
+      return;
+    }
+    saveInFlight.current = true;
+    setSavingCell(true);
+    setEditError(null);
+    try {
+      const value = parseValue(raw, colDef.type);
+      await api(`/api/v1/${ref}/tables/${selectedTable.name}?id=eq.${encodeURIComponent(String(idVal))}`, {
+        method: 'PATCH',
+        apiKey,
+        admin: false,
+        body: { [column]: value },
+      });
+      setEditingCell(null);
+      await loadRows();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Failed to save cell');
+    } finally {
+      setSavingCell(false);
+      saveInFlight.current = false;
+    }
+  }
+
+  function applyFilters(e: FormEvent) {
+    e.preventDefault();
+    setPage(0);
+    // The loadRows effect re-runs when appliedSearch changes.
+    setAppliedSearch(searchInput);
+  }
+
+  function clearFilters() {
+    setSearchInput('');
+    setAppliedSearch('');
+    setFilterCol('');
+    setFilterVal('');
+    setSortCol('');
+    setPage(0);
+  }
+
+  function toggleSort(column: string) {
+    setPage(0);
+    if (sortCol === column) {
+      setSortDir(sortDir === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortCol(column);
+      setSortDir('asc');
+    }
+  }
+
+  function cellDisplay(value: unknown): string {
+    if (value === null || value === undefined) return '';
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+
   return (
     <div className="grid gap-6 lg:grid-cols-3">
       <div className="space-y-6 lg:col-span-1">
@@ -337,16 +636,33 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                       value={col.type}
                       onChange={(e) => {
                         const next = [...columns];
-                        next[i] = { ...next[i], type: e.target.value as TableColumn['type'] };
+                        const t = e.target.value as TableColumn['type'];
+                        next[i] = { ...next[i], type: t, dimensions: t === 'vector' ? (next[i].dimensions ?? 3) : undefined };
                         setColumns(next);
                       }}
                       aria-label={`Column ${i + 1} type`}
                       className="w-32 shrink-0"
                     >
-                      {COLUMN_TYPES.map((t) => (
+                      {typeOptions.map((t) => (
                         <option key={t} value={t}>{t}</option>
                       ))}
                     </Select>
+                    {col.type === 'vector' && (
+                      <Input
+                        type="number"
+                        min={1}
+                        max={2000}
+                        value={col.dimensions ?? 3}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[i] = { ...next[i], dimensions: Number(e.target.value) || 3 };
+                          setColumns(next);
+                        }}
+                        aria-label={`Column ${i + 1} dimensions`}
+                        title="Vector dimensions (1–2000)"
+                        className="w-20 shrink-0"
+                      />
+                    )}
                     <label className="flex shrink-0 items-center gap-1 text-xs text-zinc-400" title="Nullable">
                       <input
                         type="checkbox"
@@ -510,18 +826,77 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                   )
                   .join(', ')}
               </p>
+              <form onSubmit={applyFilters} className="mb-3 flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="rows-search">Search all columns</label>
+                  <Input
+                    id="rows-search"
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder="substring, server-side"
+                  />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="rows-filter-col">Filter column</label>
+                  <Select id="rows-filter-col" value={filterCol} onChange={(e) => setFilterCol(e.target.value)}>
+                    <option value="">— none —</option>
+                    {['id', 'created_at', ...selectedTable.columns.map((c) => c.name)].map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="rows-filter-op">Operator</label>
+                  <Select id="rows-filter-op" value={filterOp} onChange={(e) => setFilterOp(e.target.value)}>
+                    {['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like'].map((o) => (
+                      <option key={o} value={o}>{o}</option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="rows-filter-val">Filter value</label>
+                  <Input
+                    id="rows-filter-val"
+                    value={filterVal}
+                    onChange={(e) => setFilterVal(e.target.value)}
+                    placeholder={filterOp === 'like' ? '%pattern%' : 'value'}
+                    disabled={!filterCol}
+                  />
+                </div>
+                <Button type="submit" disabled={rowsLoading}>
+                  Apply filters
+                </Button>
+                <Button variant="secondary" onClick={clearFilters} disabled={rowsLoading}>
+                  Clear
+                </Button>
+              </form>
+              <p className="mb-3 text-xs text-zinc-500">
+                Search and filters run on the server (row-list endpoint). Click a column
+                header to sort; click a cell to edit it in place.
+              </p>
               <ErrorBox error={rowsError} />
+              <ErrorBox error={editError} />
               {rowsLoading ? (
                 <Spinner label="Loading rows…" />
               ) : rows.length === 0 ? (
-                <p className="text-sm text-zinc-400">No rows yet (first 20 shown).</p>
+                <p className="text-sm text-zinc-400">No rows match (page {page + 1}).</p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-zinc-800 text-xs uppercase text-zinc-500">
                         {Object.keys(rows[0]).map((k) => (
-                          <th key={k} className="px-2 py-2 font-medium">{k}</th>
+                          <th key={k} className="px-2 py-2 font-medium">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort(k)}
+                              title={`Sort by ${k}`}
+                              className="hover:text-zinc-200"
+                            >
+                              {k}
+                              {sortCol === k ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
+                            </button>
+                          </th>
                         ))}
                         <th className="px-2 py-2" />
                       </tr>
@@ -529,11 +904,48 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                     <tbody>
                       {rows.map((row, i) => (
                         <tr key={i} className="border-b border-zinc-800/60">
-                          {Object.keys(rows[0]).map((k) => (
-                            <td key={k} className="max-w-xs truncate px-2 py-2 font-mono text-xs text-zinc-300">
-                              {typeof row[k] === 'object' ? JSON.stringify(row[k]) : String(row[k] ?? '')}
-                            </td>
-                          ))}
+                          {Object.keys(rows[0]).map((k) => {
+                            const editable =
+                              k !== 'id' &&
+                              k !== 'created_at' &&
+                              selectedTable.columns.some((c) => c.name === k);
+                            const isEditing =
+                              editingCell !== null &&
+                              editingCell.id === String(row['id'] ?? '') &&
+                              editingCell.column === k;
+                            return (
+                              <td
+                                key={k}
+                                className="max-w-xs truncate px-2 py-2 font-mono text-xs text-zinc-300"
+                                title={editable ? 'Click to edit' : undefined}
+                                onClick={() => {
+                                  if (!editable) return;
+                                  setEditError(null);
+                                  setEditingCell({ id: String(row['id'] ?? ''), column: k });
+                                  setEditValue(cellDisplay(row[k]));
+                                }}
+                              >
+                                {isEditing ? (
+                                  <Input
+                                    autoFocus
+                                    value={editValue}
+                                    disabled={savingCell}
+                                    onChange={(e) => setEditValue(e.target.value)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') void saveCell(row, k, editValue);
+                                      if (e.key === 'Escape') setEditingCell(null);
+                                    }}
+                                    onBlur={() => {
+                                      if (editingCell) void saveCell(row, k, editValue);
+                                    }}
+                                  />
+                                ) : (
+                                  cellDisplay(row[k])
+                                )}
+                              </td>
+                            );
+                          })}
                           <td className="px-2 py-2 text-right">
                             <Button
                               variant="danger"
@@ -547,6 +959,25 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                       ))}
                     </tbody>
                   </table>
+                  <div className="mt-3 flex items-center gap-2 text-xs text-zinc-400">
+                    <Button
+                      variant="secondary"
+                      disabled={page === 0 || rowsLoading}
+                      onClick={() => setPage(page - 1)}
+                    >
+                      ← Prev
+                    </Button>
+                    <span>
+                      Page {page + 1} · {rowsCount} total
+                    </span>
+                    <Button
+                      variant="secondary"
+                      disabled={(page + 1) * PAGE_SIZE >= rowsCount || rowsLoading}
+                      onClick={() => setPage(page + 1)}
+                    >
+                      Next →
+                    </Button>
+                  </div>
                 </div>
               )}
             </Card>
@@ -581,11 +1012,17 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                 <div>
                   <label className={labelCls} htmlFor="add-col-type">Type</label>
                   <Select id="add-col-type" value={addColType} onChange={(e) => setAddColType(e.target.value as TableColumn['type'])}>
-                    {COLUMN_TYPES.map((t) => (
+                    {typeOptions.map((t) => (
                       <option key={t} value={t}>{t}</option>
                     ))}
                   </Select>
                 </div>
+                {addColType === 'vector' && (
+                  <div>
+                    <label className={labelCls} htmlFor="add-col-dims">Dimensions</label>
+                    <Input id="add-col-dims" type="number" min={1} max={2000} value={addColDimensions} onChange={(e) => setAddColDimensions(Number(e.target.value) || 3)} />
+                  </div>
+                )}
                 <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
                   <input type="checkbox" checked={addColNullable} onChange={(e) => setAddColNullable(e.target.checked)} />
                   Nullable
@@ -685,6 +1122,192 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                 </div>
                 <Button type="submit" disabled={savingPolicy}>
                   {savingPolicy ? 'Saving…' : 'Save policy'}
+                </Button>
+              </form>
+            </Card>
+
+            <Card>
+              <h2 className="mb-3 text-sm font-semibold text-zinc-100">Indexes</h2>
+              <ErrorBox error={indexesError} />
+              {indexes.length === 0 ? (
+                <p className="mb-3 text-sm text-zinc-400">No indexes besides the primary key.</p>
+              ) : (
+                <ul className="mb-3 space-y-1">
+                  {indexes.map((ix) => (
+                    <li key={ix.name} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-zinc-200">
+                        {ix.name} {ix.unique ? '· unique' : ''}
+                        <span className="block text-zinc-500">{ix.definition}</span>
+                      </span>
+                      {ix.name !== `${selectedTable.name}_pkey` && (
+                        <Button variant="danger" onClick={() => dropIndex(ix.name)}>Drop</Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <form onSubmit={createIndex} className="flex flex-wrap items-end gap-2">
+                <div>
+                  <span className={labelCls}>Columns</span>
+                  <div className="flex flex-wrap gap-3 pt-1">
+                    {['id', 'created_at', ...selectedTable.columns.map((c) => c.name)].map((c) => (
+                      <label key={c} className="flex items-center gap-1 text-xs text-zinc-300">
+                        <input
+                          type="checkbox"
+                          checked={idxCols.includes(c)}
+                          onChange={(e) =>
+                            setIdxCols(e.target.checked ? [...idxCols, c] : idxCols.filter((x) => x !== c))
+                          }
+                        />
+                        <span className="font-mono">{c}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="idx-method">Method</label>
+                  <Select id="idx-method" value={idxMethod} onChange={(e) => setIdxMethod(e.target.value as 'btree' | 'hash' | 'gin')}>
+                    <option value="btree">btree</option>
+                    <option value="hash">hash</option>
+                    <option value="gin">gin</option>
+                  </Select>
+                </div>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={idxUnique} onChange={(e) => setIdxUnique(e.target.checked)} />
+                  Unique
+                </label>
+                <Button type="submit" disabled={creatingIdx || idxCols.length === 0}>
+                  {creatingIdx ? 'Creating…' : 'Create index'}
+                </Button>
+              </form>
+            </Card>
+
+            <Card>
+              <h2 className="mb-3 text-sm font-semibold text-zinc-100">Triggers</h2>
+              <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+                A trigger runs a database function (returning{' '}
+                <code className="font-mono">trigger</code> — create one on the Database
+                Functions page) when rows change. The built-in realtime trigger (
+                <code className="font-mono">fb_notify_*</code>) is hidden here.
+              </p>
+              <ErrorBox error={triggersError} />
+              {triggers.length === 0 ? (
+                <p className="mb-3 text-sm text-zinc-400">No triggers on this table.</p>
+              ) : (
+                <ul className="mb-3 space-y-1">
+                  {triggers.map((t) => (
+                    <li key={t.name} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-zinc-200">
+                        {t.name} · {t.timing} {t.events.join(' OR ')} → {t.function_name}()
+                      </span>
+                      <Button variant="danger" onClick={() => dropTrigger(t.name)}>Drop</Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <form onSubmit={createTrigger} className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="trg-name">Trigger name</label>
+                  <Input id="trg-name" value={trgName} onChange={(e) => setTrgName(e.target.value)} placeholder="trg_log_insert" />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="trg-timing">Timing</label>
+                  <Select id="trg-timing" value={trgTiming} onChange={(e) => setTrgTiming(e.target.value as 'BEFORE' | 'AFTER')}>
+                    <option value="AFTER">AFTER</option>
+                    <option value="BEFORE">BEFORE</option>
+                  </Select>
+                </div>
+                <div>
+                  <span className={labelCls}>Events</span>
+                  <div className="flex gap-3 pt-1">
+                    {['INSERT', 'UPDATE', 'DELETE'].map((ev) => (
+                      <label key={ev} className="flex items-center gap-1 text-xs text-zinc-300">
+                        <input
+                          type="checkbox"
+                          checked={trgEvents.includes(ev)}
+                          onChange={(e) =>
+                            setTrgEvents(e.target.checked ? [...trgEvents, ev] : trgEvents.filter((x) => x !== ev))
+                          }
+                        />
+                        {ev}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="trg-function">Function</label>
+                  <Select id="trg-function" value={trgFunction} onChange={(e) => setTrgFunction(e.target.value)}>
+                    <option value="">— trigger function —</option>
+                    {rpcFunctions
+                      .filter((f) => f.returns === 'trigger')
+                      .map((f) => (
+                        <option key={f.name} value={f.name}>{f.name}()</option>
+                      ))}
+                  </Select>
+                </div>
+                <Button type="submit" disabled={creatingTrg || !trgName.trim() || !trgFunction || trgEvents.length === 0}>
+                  {creatingTrg ? 'Creating…' : 'Create trigger'}
+                </Button>
+              </form>
+              {rpcFunctions.filter((f) => f.returns === 'trigger').length === 0 && (
+                <p className="mt-2 text-xs text-zinc-500">
+                  No trigger functions exist yet — create one (returns{' '}
+                  <code className="font-mono">trigger</code>) on the Database Functions page.
+                </p>
+              )}
+            </Card>
+
+            <Card>
+              <h2 className="mb-3 text-sm font-semibold text-zinc-100">Column privileges</h2>
+              <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+                Per-column read/write grants for <code className="font-mono">anon</code> and{' '}
+                <code className="font-mono">authenticated</code>. No entry means full access. A
+                denied read strips the column from SELECT results for that role; a denied
+                write rejects inserts/updates that include the column with a 400 naming it.
+                The project API key and admin JWT always bypass these.
+              </p>
+              <ErrorBox error={colPrivsError} />
+              {colPrivs.length === 0 ? (
+                <p className="mb-3 text-sm text-zinc-400">No column restrictions — all columns are open.</p>
+              ) : (
+                <ul className="mb-3 space-y-1">
+                  {colPrivs.map((p) => (
+                    <li key={p.id} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-zinc-200">
+                        {p.column_name} · {p.role} · read {p.can_read ? 'allow' : 'deny'} · write {p.can_write ? 'allow' : 'deny'}
+                      </span>
+                      <Button variant="danger" onClick={() => deleteColPriv(p.id)}>Delete</Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <form onSubmit={saveColPriv} className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label className={labelCls} htmlFor="priv-column">Column</label>
+                  <Select id="priv-column" value={privColumn} onChange={(e) => setPrivColumn(e.target.value)}>
+                    <option value="">— column —</option>
+                    {['id', 'created_at', ...selectedTable.columns.map((c) => c.name)].map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="priv-role">Role</label>
+                  <Select id="priv-role" value={privRole} onChange={(e) => setPrivRole(e.target.value as 'anon' | 'authenticated')}>
+                    <option value="anon">anon</option>
+                    <option value="authenticated">authenticated</option>
+                  </Select>
+                </div>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={privCanRead} onChange={(e) => setPrivCanRead(e.target.checked)} />
+                  Can read
+                </label>
+                <label className="flex items-center gap-2 pb-2 text-sm text-zinc-300">
+                  <input type="checkbox" checked={privCanWrite} onChange={(e) => setPrivCanWrite(e.target.checked)} />
+                  Can write
+                </label>
+                <Button type="submit" disabled={savingPriv || !privColumn}>
+                  {savingPriv ? 'Saving…' : 'Save privilege'}
                 </Button>
               </form>
             </Card>

@@ -10,6 +10,21 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [loading, setLoading] = useState(false);
   const [googleError, setGoogleError] = useState<string | null>(null);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [githubConfigured, setGithubConfigured] = useState<boolean | null>(null);
+  const [githubError, setGithubError] = useState<string | null>(null);
+  const [githubLoading, setGithubLoading] = useState(false);
+
+  // Probe GitHub OAuth the same way Settings probes Google: GET
+  // /auth/admin/github/url returns 501 when it is not configured, in
+  // which case the button stays disabled with an explanation.
+  useEffect(() => {
+    api<{ url: string }>('/auth/admin/github/url', { admin: false })
+      .then(() => setGithubConfigured(true))
+      .catch((err: unknown) => {
+        const status = err instanceof Error && 'status' in err ? (err as { status: number }).status : 0;
+        setGithubConfigured(status === 501 ? false : null);
+      });
+  }, []);
 
   // Google OAuth callback lands back here with the admin tokens in the
   // URL fragment (the backend redirects to FRONTEND_URL#admin_token=...).
@@ -41,6 +56,24 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
       );
     } finally {
       setGoogleLoading(false);
+    }
+  }
+
+  async function signInWithGithub() {
+    setGithubError(null);
+    setGithubLoading(true);
+    try {
+      const res = await api<{ url: string }>('/auth/admin/github/url', { admin: false });
+      window.location.href = res.url;
+    } catch (err) {
+      // 501 when GitHub OAuth is not configured on this server.
+      setGithubError(
+        err instanceof Error
+          ? err.message
+          : 'GitHub sign-in is not configured on this server.',
+      );
+    } finally {
+      setGithubLoading(false);
     }
   }
 
@@ -158,6 +191,24 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             Google sign-in needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI set
             on the server (see README, Google OAuth). If they are not set, the button shows a
             clear "not configured" message instead of a fake login.
+          </p>
+          <Button
+            variant="secondary"
+            className="mt-2 w-full"
+            disabled={githubLoading || githubConfigured === false}
+            onClick={signInWithGithub}
+          >
+            {githubLoading
+              ? 'Please wait…'
+              : githubConfigured === false
+                ? 'Sign in with GitHub (not configured)'
+                : 'Sign in with GitHub'}
+          </Button>
+          <ErrorBox error={githubError} />
+          <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+            GitHub sign-in needs GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_REDIRECT_URI set
+            on the server (see README). If they are not set, this button is disabled — a login is
+            never faked.
           </p>
         </Card>
       </div>

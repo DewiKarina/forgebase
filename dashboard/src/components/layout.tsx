@@ -16,14 +16,25 @@ export interface NavItem {
 export const GLOBAL_NAV: (route: Route) => NavItem[] = (route) => [
   { label: 'Home', href: '#/', active: route.name === 'home' },
   { label: 'Projects', href: '#/projects', active: route.name === 'projects' },
+  { label: 'Organizations', href: '#/organizations', active: route.name === 'organizations' },
   { label: 'Audit Logs', href: '#/audit', active: route.name === 'audit' },
   { label: 'Settings', href: '#/settings', active: route.name === 'settings' },
 ];
 
 export const PROJECT_NAV: (ref: string, page: ProjectPage) => NavItem[] = (ref, page) => [
   { label: 'Overview', href: projectUrl(ref, 'overview'), active: page === 'overview' },
+  { label: 'Usage', href: projectUrl(ref, 'usage'), active: page === 'usage' },
+  { label: 'Advisors', href: projectUrl(ref, 'advisors'), active: page === 'advisors' },
+  { label: 'Logs', href: projectUrl(ref, 'logs'), active: page === 'logs' },
+  { label: 'Backups', href: projectUrl(ref, 'backups'), active: page === 'backups' },
   { label: 'Table Editor', href: projectUrl(ref, 'tables'), active: page === 'tables' },
   { label: 'SQL Editor', href: projectUrl(ref, 'sql'), active: page === 'sql' },
+  { label: 'Database Functions', href: projectUrl(ref, 'rpc'), active: page === 'rpc' },
+  { label: 'GraphQL', href: projectUrl(ref, 'graphql'), active: page === 'graphql' },
+  { label: 'Schema', href: projectUrl(ref, 'schema'), active: page === 'schema' },
+  { label: 'Webhooks', href: projectUrl(ref, 'webhooks'), active: page === 'webhooks' },
+  { label: 'Extensions', href: projectUrl(ref, 'extensions'), active: page === 'extensions' },
+  { label: 'Roles', href: projectUrl(ref, 'roles'), active: page === 'roles' },
   { label: 'Authentication', href: projectUrl(ref, 'auth'), active: page === 'auth' },
   { label: 'Storage', href: projectUrl(ref, 'storage'), active: page === 'storage' },
   { label: 'Edge Functions', href: projectUrl(ref, 'functions'), active: page === 'functions' },

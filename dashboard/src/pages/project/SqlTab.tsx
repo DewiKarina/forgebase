@@ -1,11 +1,19 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, Textarea, labelCls } from '../../components/ui';
 
 interface SqlResult {
   columns: string[];
   rows: Record<string, unknown>[];
   rowCount: number;
+}
+
+interface SavedQuery {
+  id: string;
+  project_ref: string | null;
+  name: string;
+  sql: string;
+  created_at: string;
 }
 
 const EXAMPLE = `SELECT id, title, done, created_at FROM todos ORDER BY created_at DESC LIMIT 20`;
@@ -19,6 +27,56 @@ export default function SqlTab({ ref }: { ref: string }) {
   const [history, setHistory] = useState<
     { sql: string; at: string; ok: boolean; rowCount: number | null; error: string | null }[]
   >([]);
+  const [saved, setSaved] = useState<SavedQuery[]>([]);
+  const [savedLoading, setSavedLoading] = useState(true);
+  const [savedError, setSavedError] = useState<string | null>(null);
+  const [saveName, setSaveName] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const loadSaved = useCallback(async () => {
+    setSavedLoading(true);
+    setSavedError(null);
+    try {
+      setSaved(await api<SavedQuery[]>(`/api/v1/saved-queries?project_ref=${encodeURIComponent(ref)}`));
+    } catch (err) {
+      setSavedError(err instanceof Error ? err.message : 'Failed to load saved queries');
+    } finally {
+      setSavedLoading(false);
+    }
+  }, [ref]);
+
+  useEffect(() => {
+    loadSaved();
+  }, [loadSaved]);
+
+  async function saveQuery(e: FormEvent) {
+    e.preventDefault();
+    if (!saveName.trim() || !sql.trim()) return;
+    setSaving(true);
+    setSavedError(null);
+    try {
+      await api('/api/v1/saved-queries', {
+        method: 'POST',
+        body: { name: saveName.trim(), sql, project_ref: ref },
+      });
+      setSaveName('');
+      await loadSaved();
+    } catch (err) {
+      setSavedError(err instanceof Error ? err.message : 'Failed to save query');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function deleteSaved(id: string) {
+    if (!window.confirm('Delete this saved query?')) return;
+    try {
+      await api(`/api/v1/saved-queries/${id}`, { method: 'DELETE' });
+      await loadSaved();
+    } catch (err) {
+      setSavedError(err instanceof Error ? err.message : 'Failed to delete saved query');
+    }
+  }
 
   async function run(e: FormEvent) {
     e.preventDefault();
@@ -48,6 +106,51 @@ export default function SqlTab({ ref }: { ref: string }) {
 
   return (
     <div className="space-y-6">
+      <Card>
+        <h2 className="mb-1 text-sm font-semibold text-zinc-100">Saved queries</h2>
+        <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+          Snippets saved to your admin account for this project. Click one to load it into
+          the editor, or delete it. Saving stores the current editor text under a name.
+        </p>
+        <ErrorBox error={savedError} />
+        {savedLoading ? (
+          <Spinner label="Loading saved queries…" />
+        ) : saved.length === 0 ? (
+          <p className="mb-3 text-sm text-zinc-400">No saved queries for this project yet.</p>
+        ) : (
+          <ul className="mb-3 space-y-1">
+            {saved.map((q) => (
+              <li key={q.id} className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 px-3 py-2 text-sm">
+                <button
+                  type="button"
+                  onClick={() => setSql(q.sql)}
+                  className="min-w-0 flex-1 text-left"
+                  title="Load into the editor"
+                >
+                  <span className="block truncate font-mono text-xs text-zinc-200">{q.name}</span>
+                  <span className="block truncate font-mono text-xs text-zinc-500">{q.sql}</span>
+                </button>
+                <span className="flex shrink-0 gap-2">
+                  <Button variant="secondary" onClick={() => { setSql(q.sql); }}>
+                    Load
+                  </Button>
+                  <Button variant="danger" onClick={() => deleteSaved(q.id)}>Delete</Button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <form onSubmit={saveQuery} className="flex flex-wrap items-end gap-2">
+          <div className="min-w-48 flex-1">
+            <label className={labelCls} htmlFor="save-name">Save current query as</label>
+            <Input id="save-name" value={saveName} onChange={(e) => setSaveName(e.target.value)} placeholder="e.g. Recent todos" />
+          </div>
+          <Button type="submit" disabled={saving || !saveName.trim() || !sql.trim()}>
+            {saving ? 'Saving…' : 'Save query'}
+          </Button>
+        </form>
+      </Card>
+
       <Card>
         <h2 className="mb-1 text-sm font-semibold text-zinc-100">SQL editor</h2>
         <p className="mb-4 text-xs leading-relaxed text-zinc-500">

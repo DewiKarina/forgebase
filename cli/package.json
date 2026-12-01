@@ -1,0 +1,1 @@
+{"bin":{"forgebase":"./bin/forgebase.mjs"},"description":"Command-line client for ForgeBase — login, projects, SQL, tables, functions, users. Dependency-free (Node built-ins only).","engines":{"node":">=20"},"license":"MIT","name":"forgebase-cli","private":true,"type":"module","version":"0.1.0"}

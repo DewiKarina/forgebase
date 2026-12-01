@@ -44,10 +44,14 @@ export default function ProjectLayout({
       setKeys(stored);
       return;
     }
+    // Org members cannot use /projects/:ref/keys (ownership-only);
+    // /api/v1/org-projects/:ref returns the keys for non-viewers.
     api<{ apiKey: string; anonKey: string }>(`/projects/${ref}/keys`)
+      .catch(() => api<{ apiKey?: string; anonKey?: string }>(`/api/v1/org-projects/${ref}`))
       .then((k) => {
-        saveProjectKeys(ref, k);
-        setKeys(k);
+        if (!k.apiKey || !k.anonKey) return;
+        saveProjectKeys(ref, { apiKey: k.apiKey, anonKey: k.anonKey });
+        setKeys({ apiKey: k.apiKey, anonKey: k.anonKey });
       })
       .catch(() => undefined);
   }, [ref]);
@@ -56,7 +60,11 @@ export default function ProjectLayout({
     setLoading(true);
     setError(null);
     setProject(null);
+    // GET /projects/:ref requires ownership; org members fall back to
+    // GET /api/v1/org-projects/:ref, which also accepts org membership
+    // (viewers get the project without its keys).
     api<Project>(`/projects/${ref}`)
+      .catch(() => api<Project>(`/api/v1/org-projects/${ref}`))
       .then((p) => {
         setProject(p);
         setLoading(false);
@@ -75,6 +83,9 @@ export default function ProjectLayout({
 
   const titles: Record<ProjectPage, string> = {
     overview: 'Project overview',
+    usage: 'Usage',
+    advisors: 'Advisors',
+    backups: 'Backups',
     tables: 'Table Editor',
     sql: 'SQL Editor',
     auth: 'Authentication',
@@ -84,6 +95,13 @@ export default function ProjectLayout({
     realtime: 'Realtime',
     api: 'API Docs',
     settings: 'Project Settings',
+    logs: 'Logs',
+    webhooks: 'Database Webhooks',
+    rpc: 'Database Functions',
+    graphql: 'GraphQL',
+    schema: 'Schema Export & Migrations',
+    extensions: 'Extensions',
+    roles: 'Database Roles',
   };
 
   if (loading) {

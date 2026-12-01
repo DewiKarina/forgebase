@@ -51,9 +51,15 @@ export function dbError(err: unknown): unknown {
   if (code === "23505") return badRequest(`duplicate value: ${message}`);
   if (code === "2BP01")
     return badRequest(`cannot drop: other tables depend on it — drop the dependent tables first: ${message}`);
+  // Duplicate table/index: the registry said the name was free but the
+  // physical object already exists (e.g. after a manual cleanup).
+  if (code === "42P07") return conflict(`already exists: ${message}`);
   if (code === "22P02" || code === "22P03" || code === "42883" || code === "42703") {
     return badRequest(`invalid value: ${message}`);
   }
+  // Undefined object: e.g. type "vector" does not exist because the
+  // vector extension is not enabled yet — a client error, not a 500.
+  if (code === "42704") return badRequest(`undefined object: ${message}`);
   if (code === "42P01") return badRequest(`referenced table does not exist: ${message}`);
   return err;
 }
@@ -87,6 +93,7 @@ export const COLUMN_TYPES = [
   "timestamp",
   "jsonb",
   "uuid",
+  "vector",
 ] as const;
 export type ColumnType = (typeof COLUMN_TYPES)[number];
 
@@ -102,6 +109,8 @@ export interface ColumnDef {
   nullable?: boolean;
   primary?: boolean;
   references?: ForeignKeyRef;
+  /** Vector dimensions (only for type "vector"; 1..2000, default 3). */
+  dimensions?: number;
 }
 
 const FK_ON_DELETE = ["cascade", "set null", "restrict"] as const;
@@ -121,6 +130,17 @@ export function validateColumns(input: unknown): ColumnDef[] {
       throw badRequest(`invalid column type: ${String(type)}`);
     if (seen.has(name)) throw badRequest(`duplicate column: ${name}`);
     seen.add(name);
+    // Vector columns carry their dimension count (pgvector vector(n)).
+    let dimensions: number | undefined;
+    if (type === "vector") {
+      const d = (c as Record<string, unknown>).dimensions;
+      if (d === undefined || d === null) dimensions = 3;
+      else if (typeof d !== "number" || !Number.isInteger(d) || d < 1 || d > 2000)
+        throw badRequest(`column ${name}: dimensions must be an integer between 1 and 2000`);
+      else dimensions = d;
+    } else if ((c as Record<string, unknown>).dimensions !== undefined) {
+      throw badRequest(`column ${name}: dimensions is only valid for vector columns`);
+    }
     let references: ForeignKeyRef | undefined;
     if (c.references !== undefined && c.references !== null) {
       const r = c.references as Record<string, unknown>;
@@ -143,6 +163,7 @@ export function validateColumns(input: unknown): ColumnDef[] {
       nullable: c.nullable !== false,
       primary: c.primary === true,
       references,
+      ...(dimensions !== undefined ? { dimensions } : {}),
     });
   }
   return cols;
@@ -201,6 +222,25 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
       )
         throw badRequest(`column ${col.name} must be a uuid`);
       return value;
+    case "vector": {
+      // Accepts a number array ([0.1, 0.2]) or its string form
+      // ("[0.1, 0.2]"). Normalised to the canonical "[a,b,c]" string,
+      // which Postgres casts to vector. Dimension mismatches are
+      // rejected by Postgres (400 via dbError).
+      let nums: unknown[];
+      if (Array.isArray(value)) nums = value;
+      else if (typeof value === "string") {
+        const m = value.trim().match(/^\[([\s\S]*)\]$/);
+        if (!m) throw badRequest(`column ${col.name} must be a vector like "[0.1, 0.2, 0.3]"`);
+        nums = m[1].trim() === "" ? [] : m[1].split(",").map((s) => s.trim());
+      } else {
+        throw badRequest(`column ${col.name} must be a vector like "[0.1, 0.2, 0.3]"`);
+      }
+      const parsed = nums.map((n) => (typeof n === "number" ? n : Number(n)));
+      if (parsed.length === 0 || parsed.some((n) => !Number.isFinite(n)))
+        throw badRequest(`column ${col.name} must be a vector of numbers like "[0.1, 0.2, 0.3]"`);
+      return `[${parsed.join(",")}]`;
+    }
     default:
       throw badRequest(`unknown column type ${col.type}`);
   }

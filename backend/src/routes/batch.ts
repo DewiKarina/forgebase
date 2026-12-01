@@ -11,6 +11,7 @@ import {
 } from "../util";
 import { broadcast } from "../realtime";
 import { checkPolicy } from "./policies";
+import { fireWebhooks, checkColumnWrite } from "./dbExtras";
 import { getTableDef, projectSchema, buildWhere } from "./tables";
 
 /**
@@ -77,6 +78,7 @@ export function registerBatchRoutes(app: FastifyInstance): void {
             names.map((n, i) => [n, values[i]]),
           );
           await checkPolicy(ref, table, role, "insert", candidate);
+          await checkColumnWrite(ref, table, role, names);
           const placeholders = values.map((_, i) => `$${i + 1}`).join(", ");
           const sql =
             names.length > 0
@@ -106,11 +108,13 @@ export function registerBatchRoutes(app: FastifyInstance): void {
             checkWhere.params,
           );
           for (const row of target.rows) await checkPolicy(ref, table, role, "update", row);
+          await checkColumnWrite(ref, table, role, Object.keys(data));
+          const oldById = new Map(target.rows.map((r) => [String(r.id), r]));
           const sql = `UPDATE ${qi(projectSchema(ref))}.${qi(table)} SET ${sets.join(", ")} ${where.sql} RETURNING *`;
           const { rows } = await client.query(sql, where.params);
           results.push(rows);
           for (const row of rows)
-            events.push({ project: ref, table, event: "UPDATE", row });
+            events.push({ project: ref, table, event: "UPDATE", row, old_row: oldById.get(String(row.id)) });
         } else if (method === "delete") {
           const filter = toFilter(op.filter);
           const params: unknown[] = [];
@@ -138,8 +142,17 @@ export function registerBatchRoutes(app: FastifyInstance): void {
     } finally {
       client.release();
     }
-    // Only broadcast after the commit succeeded.
+    // Only broadcast/fire webhooks after the commit succeeded.
     for (const e of events) broadcast(e);
+    for (const e of events) {
+      void fireWebhooks(
+        e.project,
+        e.table,
+        e.event as "INSERT" | "UPDATE" | "DELETE",
+        e.row,
+        e.old_row ?? null,
+      );
+    }
     return reply.send({ results });
   });
 }

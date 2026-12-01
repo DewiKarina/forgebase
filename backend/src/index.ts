@@ -12,13 +12,26 @@ import { registerAdminRoutes, registerProjectRoutes } from "./routes/admin";
 import { registerTableRoutes } from "./routes/tables";
 import { registerProjectAuthRoutes } from "./routes/projectAuth";
 import { registerStorageRoutes } from "./routes/storage";
-import { registerFunctionRoutes } from "./routes/functions";
+import { registerStorageExtrasRoutes } from "./routes/storageExtras";
+import { registerFunctionRoutes, startFunctionCronTicker } from "./routes/functions";
 import { registerPolicyRoutes } from "./routes/policies";
 import { registerSqlRoutes } from "./routes/sql";
 import { registerGoogleAuthRoutes } from "./routes/googleAuth";
+import { registerGithubAuthRoutes } from "./routes/githubAuth";
+import { registerAuthExtrasRoutes } from "./routes/authExtras";
 import { registerSecretRoutes } from "./routes/secrets";
 import { registerAuditRoutes } from "./routes/audit";
 import { registerBatchRoutes } from "./routes/batch";
+import { registerDbExtrasRoutes } from "./routes/dbExtras";
+import { registerPlatformExtrasRoutes, recordUsageRequest } from "./routes/platformExtras";
+import { registerProjectSettingsRoutes, enforceStorageSettings } from "./routes/projectSettings";
+import { registerLogRoutes } from "./routes/logs";
+import {
+  registerPlatformBRoutes,
+  registerMcpRoutes,
+  enforceProjectGuards,
+  registerHttpsEnforcement,
+} from "./routes/platformB";
 import { mimeFor } from "./routes/storage";
 
 loadEnv();
@@ -96,20 +109,53 @@ async function main(): Promise<void> {
     return reply.code(500).send({ error: "internal server error" });
   });
 
-  app.get("/health", async () => ({ ok: true, service: "forgebase", version: "0.1.0" }));
+  app.get("/health", async () => ({
+    ok: true,
+    service: "forgebase",
+    version: "0.1.0",
+    // 6.2: the instance's custom domain (DOMAIN env), null when unset.
+    domain: config.domain || null,
+  }));
+
+  // 6.4 SSL enforcement (only when FORCE_HTTPS=true): redirect plain
+  // HTTP to HTTPS + HSTS header. 6.3 + 6.11: IP allowlist and org-role
+  // enforcement for project-scoped admin-JWT routes. Both hooks are
+  // registered before any route, so they apply to every route.
+  registerHttpsEnforcement(app);
+  app.addHook("preHandler", enforceProjectGuards);
+  // 8.7: storage-settings enforcement (max upload size, default bucket
+  // visibility) — same "hook before routes" pattern as the guards above.
+  app.addHook("preHandler", enforceStorageSettings);
 
   registerAdminRoutes(app);
   registerProjectRoutes(app);
   registerTableRoutes(app);
   registerProjectAuthRoutes(app);
   registerStorageRoutes(app);
+  registerStorageExtrasRoutes(app);
   registerFunctionRoutes(app);
   registerPolicyRoutes(app);
   registerSqlRoutes(app);
   registerGoogleAuthRoutes(app);
+  registerGithubAuthRoutes(app);
+  registerAuthExtrasRoutes(app);
   registerSecretRoutes(app);
   registerAuditRoutes(app);
   registerBatchRoutes(app);
+  registerDbExtrasRoutes(app);
+  registerPlatformExtrasRoutes(app);
+  registerPlatformBRoutes(app);
+  registerMcpRoutes(app);
+  registerProjectSettingsRoutes(app);
+  registerLogRoutes(app);
+
+  // 6.10 Usage: count finished project-scoped requests per day per
+  // route group (forge.usage_daily). Runs after the response is sent
+  // and can never fail the request itself (see platformExtras.ts).
+  app.addHook("onResponse", (req, _reply, done) => {
+    void recordUsageRequest(req).catch(() => undefined);
+    done();
+  });
 
   // Serve the dashboard static build (if the dashboard team built it).
   const distDir = path.resolve(__dirname, "..", "..", "dashboard", "dist");
@@ -150,6 +196,11 @@ async function main(): Promise<void> {
   console.log(`[forgebase] listening on http://${config.host}:${config.port}`);
 
   attachRealtime(app.server);
+
+  // Edge-function cron ticker: every 10 s it invokes due scheduled
+  // functions (see routes/functions.ts). Survives restarts because
+  // schedules live in forge.function_schedules.
+  startFunctionCronTicker();
 
   const shutdown = async (): Promise<void> => {
     await app.close();

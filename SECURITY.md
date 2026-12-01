@@ -28,6 +28,8 @@ Change these before exposing a ForgeBase install to the internet:
   and are stored hashed in the database.
 - Project API keys are shown only once, at project creation. Store
   them securely; there is no endpoint to retrieve a lost key.
-- Edge functions run in a Node `vm` sandbox with a 5-second timeout
-  and no `require`. Treat deployed function code as trusted input:
+- Edge functions run in a Node `vm` sandbox with a 30-second timeout
+  and no `require`. Their `fetch` can reach any public http(s) URL, but
+  SSRF protection blocks private/loopback/link-local targets and
+  redirects to them. Treat deployed function code as trusted input:
   only admins can deploy functions.

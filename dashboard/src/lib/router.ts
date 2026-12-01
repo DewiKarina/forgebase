@@ -8,12 +8,16 @@ import { useEffect, useState } from 'react';
 export type Route =
   | { name: 'home' }
   | { name: 'projects' }
+  | { name: 'organizations' }
   | { name: 'audit' }
   | { name: 'settings' }
   | { name: 'project'; ref: string; page: ProjectPage };
 
 export type ProjectPage =
   | 'overview'
+  | 'usage'
+  | 'advisors'
+  | 'backups'
   | 'tables'
   | 'sql'
   | 'auth'
@@ -22,10 +26,20 @@ export type ProjectPage =
   | 'secrets'
   | 'realtime'
   | 'api'
-  | 'settings';
+  | 'settings'
+  | 'logs'
+  | 'webhooks'
+  | 'rpc'
+  | 'graphql'
+  | 'schema'
+  | 'extensions'
+  | 'roles';
 
 const PROJECT_PAGES: ProjectPage[] = [
   'overview',
+  'usage',
+  'advisors',
+  'backups',
   'tables',
   'sql',
   'auth',
@@ -35,6 +49,13 @@ const PROJECT_PAGES: ProjectPage[] = [
   'realtime',
   'api',
   'settings',
+  'logs',
+  'webhooks',
+  'rpc',
+  'graphql',
+  'schema',
+  'extensions',
+  'roles',
 ];
 
 export function parseRoute(hash: string): Route {
@@ -42,6 +63,7 @@ export function parseRoute(hash: string): Route {
   const parts = path.split('/').filter(Boolean);
   if (parts.length === 0) return { name: 'home' };
   if (parts[0] === 'projects') return { name: 'projects' };
+  if (parts[0] === 'organizations') return { name: 'organizations' };
   if (parts[0] === 'audit') return { name: 'audit' };
   if (parts[0] === 'settings') return { name: 'settings' };
   if (parts[0] === 'project' && parts[1]) {

@@ -48,7 +48,10 @@ src/
     tables.ts     table management + auto REST CRUD
     projectAuth.ts /auth/:ref/signup|login|me
     storage.ts    buckets + upload/download/list/delete
-    functions.ts  edge function deploy/invoke (Node vm, 5 s timeout)
+    functions.ts  edge function deploy/invoke (Node vm, 30 s timeout,
+                  external fetch with SSRF protection)
+    ssrf.ts       SSRF guard for external fetch (DNS resolution +
+                  private/reserved IP blocklist)
 migrations/001_init.sql   schema `forge` + helpers + notify trigger fn
 test-e2e.sh       end-to-end test suite (see ../docs/TESTING.md)
 test-ws.js        WebSocket helper used by test-e2e.sh
@@ -97,9 +100,17 @@ Errors are always JSON `{error: "<message>"}` (400 validation, 401 auth,
 - Edge functions: `POST /functions/v1/:ref` (admin, `{slug, code}`)
   deploys (upsert). `POST /functions/v1/:ref/:slug` (api key,
   `{…input}`) runs the code as the body of `async (input, ctx) => { … }`
-  in a Node `vm` with a 5 s timeout; the `return` value is the response.
-  No `require`; the only network access is `fetch` to the project's own
-  database API (`/api/v1/<ref>/…`, api key injected). Slugs must match
+  in a Node `vm` with a 30 s timeout (`EDGE_FUNCTION_TIMEOUT_MS`,
+  default 30000); the `return` value is the response.
+  No `require`; `fetch` reaches the project's own database API
+  (`/api/v1/<ref>/…`, api key injected) AND any public http(s) URL,
+  with the caller's headers passed through unchanged — so a secret from
+  `ctx.secrets` can be sent as an `Authorization` header to a payment
+  gateway, Google, WhatsApp API, or any public API. SSRF protection
+  (`src/ssrf.ts`) resolves the hostname before fetching and blocks
+  private/loopback/link-local/reserved targets, re-checks every
+  redirect hop (max 5), and rejects non-http(s) schemes; a blocked
+  fetch answers HTTP 400 with the reason named. Slugs must match
   `[a-z0-9_]`.
 - Realtime: `WS /realtime/v1` — send `{"type":"subscribe","project":
   "<ref>","table":"<table>"}`; receive `{"type":"change","event":

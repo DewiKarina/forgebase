@@ -1,9 +1,10 @@
 import type { FastifyInstance } from "fastify";
+import * as jwt from "jsonwebtoken";
 import { pool } from "../db";
 import {
   hashPassword,
   checkPassword,
-  signUserToken,
+  issueUserSession,
   getProjectByRef,
   requireEndUser,
   requireAdmin,
@@ -11,6 +12,8 @@ import {
 import { badRequest, ApiError } from "../util";
 import { config } from "../env";
 import { logAudit } from "./audit";
+import { verifyCaptcha, triggerAuthHooks } from "./authExtras";
+import { getProjectSettings, assertSignupAllowed } from "./projectSettings";
 
 /** Requests/minute allowed on auth routes (0 in env = effectively off). */
 const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
@@ -21,13 +24,20 @@ function isEmail(s: unknown): s is string {
 
 export function registerProjectAuthRoutes(app: FastifyInstance): void {
   // POST /auth/:ref/signup {email,password} -> {user, token} (end-user JWT)
+  // A captcha_token is required only when Turnstile/hCaptcha is
+  // configured on the server (see verifyCaptcha).
   app.post("/auth/:ref/signup", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const project = await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
+    // 8.7: per-project auth settings — signups can be disabled, and the
+    // password minimum length is a project setting (default 8).
+    const settings = await getProjectSettings(ref);
+    assertSignupAllowed(settings);
     if (!isEmail(body.email)) throw badRequest("valid email required");
-    if (typeof body.password !== "string" || body.password.length < 8)
-      throw badRequest("password must be at least 8 characters");
+    if (typeof body.password !== "string" || body.password.length < settings.password_min_length)
+      throw badRequest(`password must be at least ${settings.password_min_length} characters`);
+    await verifyCaptcha(body);
     const existing = await pool.query(
       "SELECT id FROM forge.users WHERE project_ref = $1 AND email = $2",
       [ref, body.email],
@@ -39,7 +49,9 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       [ref, body.email, hash],
     );
     const user = rows[0];
-    const token = signUserToken(project, user.id, user.email);
+    const { token } = await issueUserSession(project, user.id, user.email, req);
+    await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
+    await triggerAuthHooks(project, "signup", { id: user.id, email: user.email });
     return reply.code(201).send({
       user: { id: user.id, email: user.email, created_at: user.created_at },
       token,
@@ -47,21 +59,36 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
   });
 
   // POST /auth/:ref/login {email,password} -> {user, token}
+  // Banned users get 401. When the user has MFA enabled, the answer is
+  // {mfa_required: true, mfa_token} instead of a JWT; the client then
+  // calls POST /auth/:ref/mfa/challenge with the TOTP code.
   app.post("/auth/:ref/login", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const project = await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isEmail(body.email) || typeof body.password !== "string")
       throw badRequest("email and password required");
+    await verifyCaptcha(body);
     const { rows } = await pool.query(
-      "SELECT id, email, password_hash FROM forge.users WHERE project_ref = $1 AND email = $2",
+      "SELECT id, email, password_hash, banned, mfa_enabled FROM forge.users WHERE project_ref = $1 AND email = $2",
       [ref, body.email],
     );
     if (rows.length === 0) throw new ApiError(401, "invalid credentials");
     const user = rows[0];
+    if (user.banned) throw new ApiError(401, "user is banned");
     if (!(await checkPassword(body.password, user.password_hash)))
       throw new ApiError(401, "invalid credentials");
-    const token = signUserToken(project, user.id, user.email);
+    if (user.mfa_enabled) {
+      const mfaToken = jwt.sign(
+        { sub: user.id, email: user.email, project: ref, type: "mfa" },
+        project.jwtSecret,
+        { expiresIn: "5m" },
+      );
+      return reply.send({ mfa_required: true, mfa_token: mfaToken });
+    }
+    const { token } = await issueUserSession(project, user.id, user.email, req);
+    await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
+    await triggerAuthHooks(project, "login", { id: user.id, email: user.email });
     return reply.send({ user: { id: user.id, email: user.email }, token });
   });
 
@@ -92,11 +119,47 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       [ref],
     );
     const { rows } = await pool.query(
-      `SELECT id, email, created_at FROM forge.users
+      `SELECT id, email, created_at, banned, metadata, last_sign_in_at FROM forge.users
         WHERE project_ref = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
       [ref, limit, offset],
     );
     return { data: rows, count: countRes.rows[0].c, limit, offset };
+  });
+
+  // PATCH /auth/:ref/users/:id (admin) {banned?, password?, metadata?}
+  // — ban/unban, change password (min 8 chars, hashed), merge metadata.
+  app.patch("/auth/:ref/users/:id", async (req) => {
+    const { ref, id } = req.params as { ref: string; id: string };
+    const admin = requireAdmin(req);
+    await getProjectByRef(ref);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sets: string[] = [];
+    const params: unknown[] = [id, ref];
+    if (typeof body.banned === "boolean") {
+      params.push(body.banned);
+      sets.push(`banned = $${params.length}`);
+    }
+    if (body.password !== undefined) {
+      if (typeof body.password !== "string" || body.password.length < 8)
+        throw badRequest("password must be at least 8 characters");
+      params.push(await hashPassword(body.password));
+      sets.push(`password_hash = $${params.length}`);
+    }
+    if (body.metadata !== undefined) {
+      if (typeof body.metadata !== "object" || body.metadata === null || Array.isArray(body.metadata))
+        throw badRequest("metadata must be a JSON object");
+      params.push(JSON.stringify(body.metadata));
+      sets.push(`metadata = metadata || $${params.length}::jsonb`);
+    }
+    if (sets.length === 0) throw badRequest("nothing to update (banned, password or metadata)");
+    const { rows } = await pool.query(
+      `UPDATE forge.users SET ${sets.join(", ")} WHERE id = $1 AND project_ref = $2
+       RETURNING id, email, created_at, banned, metadata, last_sign_in_at`,
+      params,
+    );
+    if (rows.length === 0) throw new ApiError(404, "user not found");
+    await logAudit(admin.email, "user.update", ref, { user_id: id, fields: sets.map((s) => s.split(" ")[0]) });
+    return rows[0];
   });
 
   // DELETE /auth/:ref/users/:id (admin) — remove an end user
