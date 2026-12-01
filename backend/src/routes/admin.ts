@@ -1,0 +1,192 @@
+import type { FastifyInstance } from "fastify";
+import { pool } from "../db";
+import {
+  hashPassword,
+  checkPassword,
+  signAdminToken,
+  createRefreshToken,
+  rotateRefreshToken,
+  requireAdmin,
+} from "../auth";
+import {
+  badRequest,
+  conflict,
+  notFound,
+  randomKey,
+  slugify,
+  isValidRef,
+  ApiError,
+} from "../util";
+import * as fs from "fs";
+import * as path from "path";
+import { config } from "../env";
+
+function isEmail(s: unknown): s is string {
+  return typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+}
+
+export function registerAdminRoutes(app: FastifyInstance): void {
+  // POST /auth/admin/signup {email,password} -> {token, refreshToken, user}
+  app.post("/auth/admin/signup", async (req, reply) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (!isEmail(body.email)) throw badRequest("valid email required");
+    if (typeof body.password !== "string" || body.password.length < 8)
+      throw badRequest("password must be at least 8 characters");
+    const existing = await pool.query("SELECT id FROM forge.admins WHERE email = $1", [body.email]);
+    if (existing.rows.length > 0) throw conflict("admin already exists");
+    const hash = await hashPassword(body.password);
+    const { rows } = await pool.query(
+      "INSERT INTO forge.admins (email, password_hash) VALUES ($1,$2) RETURNING id, email, created_at",
+      [body.email, hash],
+    );
+    const admin = rows[0];
+    const token = signAdminToken({ id: admin.id, email: admin.email });
+    const refreshToken = await createRefreshToken(admin.id);
+    return reply.send({
+      token,
+      refreshToken,
+      user: { id: admin.id, email: admin.email, created_at: admin.created_at },
+    });
+  });
+
+  // POST /auth/admin/login {email,password} -> same shape
+  app.post("/auth/admin/login", async (req, reply) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (!isEmail(body.email) || typeof body.password !== "string")
+      throw badRequest("email and password required");
+    const { rows } = await pool.query(
+      "SELECT id, email, password_hash FROM forge.admins WHERE email = $1",
+      [body.email],
+    );
+    if (rows.length === 0) throw new ApiError(401, "invalid credentials");
+    const admin = rows[0];
+    if (!(await checkPassword(body.password, admin.password_hash)))
+      throw new ApiError(401, "invalid credentials");
+    const token = signAdminToken({ id: admin.id, email: admin.email });
+    const refreshToken = await createRefreshToken(admin.id);
+    return reply.send({
+      token,
+      refreshToken,
+      user: { id: admin.id, email: admin.email },
+    });
+  });
+
+  // POST /auth/refresh {refreshToken} -> {token}
+  app.post("/auth/refresh", async (req, reply) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.refreshToken !== "string") throw badRequest("refreshToken required");
+    const { token } = await rotateRefreshToken(body.refreshToken);
+    return reply.send({ token });
+  });
+}
+
+export function registerProjectRoutes(app: FastifyInstance): void {
+  // POST /projects (admin) {name} -> {id, ref, name, apiKey, anonKey}
+  app.post("/projects", async (req, reply) => {
+    const admin = requireAdmin(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.name !== "string" || !body.name.trim())
+      throw badRequest("name required");
+    const baseRef = slugify(body.name);
+    if (!isValidRef(baseRef)) throw badRequest("name must produce a valid slug");
+    let ref = baseRef;
+    let n = 2;
+    while (true) {
+      const { rows } = await pool.query("SELECT 1 FROM forge.projects WHERE ref = $1", [ref]);
+      if (rows.length === 0) break;
+      ref = `${baseRef}-${n++}`;
+      if (ref.length > 63) throw badRequest("could not allocate a unique project ref");
+    }
+    const apiKey = randomKey("fbk_");
+    const anonKey = randomKey("fba_");
+    const jwtSecret = randomKey("fbs_", 32);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `INSERT INTO forge.projects (ref, name, api_key, anon_key, jwt_secret, owner_admin_id)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, ref, name, created_at`,
+        [ref, body.name.trim(), apiKey, anonKey, jwtSecret, admin.id],
+      );
+      await client.query("SELECT forge.create_project_schema($1)", [ref]);
+      await client.query("COMMIT");
+      const p = rows[0];
+      return reply.code(201).send({
+        id: p.id,
+        ref: p.ref,
+        name: p.name,
+        apiKey,
+        anonKey,
+        created_at: p.created_at,
+      });
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+
+  // GET /projects (admin) -> [{id,ref,name,created_at}]
+  app.get("/projects", async (req) => {
+    const admin = requireAdmin(req);
+    const { rows } = await pool.query(
+      "SELECT id, ref, name, created_at FROM forge.projects WHERE owner_admin_id = $1 ORDER BY created_at DESC",
+      [admin.id],
+    );
+    return rows;
+  });
+
+  // GET /projects/:ref (admin) -> project incl. keys (dashboard API docs page)
+  app.get("/projects/:ref", async (req) => {
+    const admin = requireAdmin(req);
+    const { ref } = req.params as { ref: string };
+    const { rows } = await pool.query(
+      "SELECT id, ref, name, api_key, anon_key, created_at FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2",
+      [ref, admin.id],
+    );
+    if (rows.length === 0) throw notFound("project not found");
+    const p = rows[0];
+    return {
+      id: p.id,
+      ref: p.ref,
+      name: p.name,
+      apiKey: p.api_key,
+      anonKey: p.anon_key,
+      created_at: p.created_at,
+    };
+  });
+
+  // DELETE /projects/:ref (admin)
+  app.delete("/projects/:ref", async (req, reply) => {
+    const admin = requireAdmin(req);
+    const { ref } = req.params as { ref: string };
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        "DELETE FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2 RETURNING ref",
+        [ref, admin.id],
+      );
+      if (rows.length === 0) {
+        await client.query("ROLLBACK");
+        throw notFound("project not found");
+      }
+      await client.query("SELECT forge.drop_project_schema($1)", [ref]);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+    // Remove storage dir for the project (best effort).
+    const dir = path.join(config.storageDir, ref);
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    return reply.code(204).send();
+  });
+}

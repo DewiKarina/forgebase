@@ -1,0 +1,16 @@
+[Unit]
+Description=ForgeBase backend
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=forgebase
+WorkingDirectory=/opt/forgebase/backend
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+# DATABASE_URL dan ADMIN_JWT_SECRET dibaca dari /opt/forgebase/backend/.env
+
+[Install]
+WantedBy=multi-user.target

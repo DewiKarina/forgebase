@@ -1,0 +1,7 @@
+forge.sbmedia.my.id {
+	reverse_proxy localhost:3000
+	encode gzip
+	log {
+		output file /var/log/caddy/forgebase.log
+	}
+}

@@ -1,0 +1,12 @@
+# Dependencies and build output (rebuilt on deploy)
+node_modules/
+dist/
+# Local secrets — NEVER commit. Render provides these as env vars.
+.env
+# Local runtime data (storage files, local DB dumps)
+data/
+backups/
+# Demo scratch (tunnel binaries, logs)
+demo/
+*.log
+.DS_Store

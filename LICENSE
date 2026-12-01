@@ -1,0 +1,20 @@
+ForgeBase — Buyer Ownership Licence
+
+Copyright (c) 2026 SB Media (seller).
+
+On full payment, the seller transfers to the buyer (and the buyer's
+company, if any) all rights, title, and interest in the ForgeBase software
+in this package: source code, database migrations, dashboard, documentation,
+and the ForgeBase name as used in this package.
+
+The buyer may use, modify, rebrand, host, resell, and sublicense the
+software without further payment to the seller and without any subscription.
+
+The software is provided "as is", without warranty of any kind, express or
+implied. The seller is not liable for the buyer's hosting, data, or
+operations after transfer.
+
+No third-party paid service is required to run ForgeBase. It is built only
+on free, open-source components (Node.js, TypeScript, Fastify, PostgreSQL,
+React, Vite, Tailwind CSS). No Supabase, Auth0, Firebase, or other hosted
+service is used or required.
