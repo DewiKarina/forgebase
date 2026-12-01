@@ -1,0 +1,6 @@
+# ForgeBase — Nixpacks config. The repo is a monorepo (backend/ + dashboard/)
+# with no root package.json, so Nixpacks detects no language provider on its
+# own and the build has no Node.js. Install Node.js explicitly so the
+# Railway build/start scripts can run npm/node.
+[phases.setup]
+nixPkgs = ["nodejs_22"]
