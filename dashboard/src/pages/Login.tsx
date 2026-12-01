@@ -82,13 +82,15 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     setError(null);
     setLoading(true);
     try {
-      const path = mode === 'login' ? '/auth/admin/login' : '/auth/admin/signup';
+      // Public signup, like Supabase: anyone can create an account.
+      // New accounts are regular users, not the instance owner.
+      const path = mode === 'login' ? '/auth/admin/login' : '/auth/signup';
       const res = await api<AdminAuthResponse>(path, {
         method: 'POST',
         admin: false,
         body: { email, password },
       });
-      setAdminSession(res.token, res.refreshToken, res.user?.email ?? email);
+      setAdminSession(res.token, res.refreshToken, res.user?.email ?? email, res.user?.role);
       onLoggedIn();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -164,14 +166,26 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             </div>
             <ErrorBox error={error} />
             <Button type="submit" variant="primary" className="w-full" disabled={loading}>
-              {loading ? 'Please wait…' : mode === 'login' ? 'Log in' : 'Create admin account'}
+              {loading ? 'Please wait…' : mode === 'login' ? 'Log in' : 'Create account'}
             </Button>
           </form>
           <p className="mt-4 text-xs leading-relaxed text-zinc-500">
             {mode === 'signup'
-              ? 'Creates the admin account for this ForgeBase instance (POST /auth/admin/signup).'
-              : 'Signs in with the admin account (POST /auth/admin/login). The JWT is stored in localStorage and sent as Authorization: Bearer on admin requests.'}
+              ? 'Create an account to use this ForgeBase instance (POST /auth/signup, password 12+ characters). New accounts are regular users — they only see and manage their own projects. The instance owner sees every project.'
+              : 'Sign in with your ForgeBase account (POST /auth/admin/login). The JWT is stored in localStorage and sent as Authorization: Bearer on admin requests.'}
           </p>
+          {mode === 'login' && (
+            <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+              No account yet?{' '}
+              <button
+                type="button"
+                className="font-medium text-emerald-400 underline hover:text-emerald-300"
+                onClick={() => setMode('signup')}
+              >
+                Create an account
+              </button>
+            </p>
+          )}
 
           <div className="my-4 flex items-center gap-3 text-xs text-zinc-500">
             <span className="h-px flex-1 bg-zinc-800" />

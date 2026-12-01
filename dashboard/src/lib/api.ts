@@ -11,6 +11,7 @@ export const API_URL =
 const ADMIN_TOKEN_KEY = 'forgebase_admin_token';
 const ADMIN_REFRESH_KEY = 'forgebase_admin_refresh';
 const ADMIN_EMAIL_KEY = 'forgebase_admin_email';
+const ADMIN_ROLE_KEY = 'forgebase_admin_role';
 const PROJECT_KEYS_KEY = 'forgebase_project_keys'; // { [ref]: { apiKey, anonKey } }
 
 export class ApiError extends Error {
@@ -29,15 +30,25 @@ export function getAdminToken(): string | null {
 export function getAdminEmail(): string | null {
   return localStorage.getItem(ADMIN_EMAIL_KEY);
 }
-export function setAdminSession(token: string, refreshToken: string | undefined, email: string) {
+export function getAdminRole(): string | null {
+  return localStorage.getItem(ADMIN_ROLE_KEY);
+}
+export function setAdminSession(
+  token: string,
+  refreshToken: string | undefined,
+  email: string,
+  role?: string,
+) {
   localStorage.setItem(ADMIN_TOKEN_KEY, token);
   if (refreshToken) localStorage.setItem(ADMIN_REFRESH_KEY, refreshToken);
   localStorage.setItem(ADMIN_EMAIL_KEY, email);
+  if (role) localStorage.setItem(ADMIN_ROLE_KEY, role);
 }
 export function clearAdminSession() {
   localStorage.removeItem(ADMIN_TOKEN_KEY);
   localStorage.removeItem(ADMIN_REFRESH_KEY);
   localStorage.removeItem(ADMIN_EMAIL_KEY);
+  localStorage.removeItem(ADMIN_ROLE_KEY);
 }
 
 export interface StoredProjectKeys {
@@ -148,7 +159,7 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
 export interface AdminAuthResponse {
   token: string;
   refreshToken: string;
-  user: { id?: string; email: string };
+  user: { id?: string; email: string; role?: string };
 }
 
 export interface Project {

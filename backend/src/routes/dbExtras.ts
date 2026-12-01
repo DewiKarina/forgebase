@@ -16,7 +16,7 @@ import {
   type GraphQLOutputType,
 } from "graphql";
 import { pool } from "../db";
-import { requireAdmin, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
+import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
 import {
   badRequest,
   notFound,
@@ -897,9 +897,8 @@ async function adminIdByEmail(email: string): Promise<string> {
 export function registerDbExtrasRoutes(app: FastifyInstance): void {
   // ---- Webhooks (1.5) ----
   app.get("/api/v1/:ref/webhooks", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT id, table_name, events, url, active, created_at
          FROM forge.webhooks WHERE project_ref = $1 ORDER BY created_at`,
@@ -909,9 +908,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/:ref/webhooks", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const v = validateWebhookBody(body);
     await getTableDef(ref, v.table_name); // 404 if the table does not exist
@@ -926,8 +924,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/:ref/webhooks/:id", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, id } = req.params as { ref: string; id: string };
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `DELETE FROM forge.webhooks WHERE id = $1 AND project_ref = $2 RETURNING id, table_name`,
       [id, ref],
@@ -938,8 +936,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/:ref/webhooks/:id/test", async (req) => {
-    requireAdmin(req);
     const { ref, id } = req.params as { ref: string; id: string };
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT id, url, secret, table_name FROM forge.webhooks
         WHERE id = $1 AND project_ref = $2`,
@@ -951,8 +949,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/v1/:ref/webhooks/:id/deliveries", async (req) => {
-    requireAdmin(req);
     const { ref, id } = req.params as { ref: string; id: string };
+    await requireConsoleProject(req, ref);
     const { rows: wh } = await pool.query(
       `SELECT id FROM forge.webhooks WHERE id = $1 AND project_ref = $2`,
       [id, ref],
@@ -969,9 +967,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- RPC / database functions (1.12) ----
   app.post("/api/v1/:ref/rpc", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (!isValidIdent(name)) throw badRequest("invalid function name (only [a-z0-9_])");
@@ -1017,16 +1014,15 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/v1/:ref/rpc", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     return listProjectFunctions(ref);
   });
 
   app.delete("/api/v1/:ref/rpc/:name", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, name } = req.params as { ref: string; name: string };
     if (!isValidIdent(name)) throw badRequest("invalid function name");
+    const { admin } = await requireConsoleProject(req, ref);
     const fns = (await listProjectFunctions(ref)).filter((f) => f.name === name);
     if (fns.length === 0) throw notFound(`function not found: ${name}`);
     for (const fn of fns) {
@@ -1090,17 +1086,17 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Triggers (1.13) ----
   app.get("/api/v1/:ref/tables/:table/triggers", async (req) => {
-    requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     return listTableTriggers(ref, table);
   });
 
   app.post("/api/v1/:ref/tables/:table/triggers", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
@@ -1138,9 +1134,9 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/:ref/tables/:table/triggers/:name", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table, name } = req.params as { ref: string; table: string; name: string };
     if (!isValidIdent(table) || !isValidIdent(name)) throw badRequest("invalid name");
+    const { admin } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const existing = await listTableTriggers(ref, table);
     if (!existing.some((t) => t.name === name)) throw notFound(`trigger not found: ${name}`);
@@ -1155,17 +1151,17 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Indexes (1.14) ----
   app.get("/api/v1/:ref/tables/:table/indexes", async (req) => {
-    requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     return listTableIndexes(ref, table);
   });
 
   app.post("/api/v1/:ref/tables/:table/indexes", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const columns = body.columns as unknown;
@@ -1196,9 +1192,9 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/:ref/tables/:table/indexes/:name", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table, name } = req.params as { ref: string; table: string; name: string };
     if (!isValidIdent(table) || !isValidIdent(name)) throw badRequest("invalid name");
+    const { admin } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     const existing = await listTableIndexes(ref, table);
     if (!existing.some((ix) => ix.name === name)) throw notFound(`index not found: ${name}`);
@@ -1350,6 +1346,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     if (body.project_ref !== undefined && body.project_ref !== null) {
       if (typeof body.project_ref !== "string") throw badRequest("invalid project_ref");
       await getProjectByRef(body.project_ref as string);
+      await requireConsoleProject(req, body.project_ref as string);
       projectRef = body.project_ref as string;
     }
     const { rows } = await pool.query(
@@ -1412,16 +1409,14 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Schema export / apply (1.15) ----
   app.get("/api/v1/:ref/schema/export", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     return { sql: await exportSchemaSql(ref) };
   });
 
   app.post("/api/v1/:ref/schema/apply", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const sqlText = body.sql as string;
     if (typeof sqlText !== "string" || !sqlText.trim()) throw badRequest("sql is required");
@@ -1448,17 +1443,17 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Column privileges (1.17) ----
   app.get("/api/v1/:ref/tables/:table/column-privileges", async (req) => {
-    requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     return getColumnPrivileges(ref, table);
   });
 
   app.post("/api/v1/:ref/tables/:table/column-privileges", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const column = body.column as string;
@@ -1485,9 +1480,9 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/:ref/tables/:table/column-privileges/:id", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table, id } = req.params as { ref: string; table: string; id: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `DELETE FROM forge.column_privileges
         WHERE id = $1 AND project_ref = $2 AND table_name = $3

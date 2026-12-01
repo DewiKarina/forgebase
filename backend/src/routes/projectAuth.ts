@@ -8,6 +8,7 @@ import {
   getProjectByRef,
   requireEndUser,
   requireAdmin,
+  requireConsoleProject,
 } from "../auth";
 import { badRequest, ApiError } from "../util";
 import { config } from "../env";
@@ -107,8 +108,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
   // GET /auth/:ref/users (admin) -> paginated end-user list, no password hashes
   app.get("/auth/:ref/users", async (req) => {
     const { ref } = req.params as { ref: string };
-    requireAdmin(req);
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 20);
     const offsetRaw = Number(q.offset ?? 0);
@@ -130,8 +130,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
   // — ban/unban, change password (min 8 chars, hashed), merge metadata.
   app.patch("/auth/:ref/users/:id", async (req) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const sets: string[] = [];
     const params: unknown[] = [id, ref];
@@ -165,8 +164,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
   // DELETE /auth/:ref/users/:id (admin) — remove an end user
   app.delete("/auth/:ref/users/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.users WHERE id = $1 AND project_ref = $2 RETURNING id",
       [id, ref],

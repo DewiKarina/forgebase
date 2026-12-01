@@ -82,18 +82,28 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
     const email = userinfo.email.toLowerCase();
 
     let admin = await pool.query(
-      "SELECT id, email FROM forge.admins WHERE email = $1",
+      "SELECT id, email, role FROM forge.admins WHERE email = $1",
       [email],
     );
     if (admin.rows.length === 0) {
       const unusable = await hashPassword(crypto.randomBytes(32).toString("hex"));
+      // First account on an owner-less instance becomes the owner;
+      // everyone after that is a regular user.
+      const ownerRes = await pool.query(
+        "SELECT 1 FROM forge.admins WHERE role = 'owner' LIMIT 1",
+      );
+      const role = ownerRes.rows.length === 0 ? "owner" : "user";
       admin = await pool.query(
-        "INSERT INTO forge.admins (email, password_hash) VALUES ($1,$2) RETURNING id, email",
-        [email, unusable],
+        "INSERT INTO forge.admins (email, password_hash, role) VALUES ($1,$2,$3) RETURNING id, email, role",
+        [email, unusable, role],
       );
     }
     const row = admin.rows[0];
-    const token = signAdminToken({ id: row.id, email: row.email });
+    const token = signAdminToken({
+      id: row.id,
+      email: row.email,
+      role: row.role === "owner" ? "owner" : "user",
+    });
     const refreshToken = await createRefreshToken(row.id);
 
     const frontend = config.frontendUrl || "/";

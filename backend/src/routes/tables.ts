@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
+import * as jwt from "jsonwebtoken";
 import { pool } from "../db";
-import { requireAdmin, requireProjectAccess, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
 import {
   badRequest,
   notFound,
@@ -81,15 +82,20 @@ async function validateReferences(
   }
 }
 
-/** Accept admin JWT OR project api key for read-only meta routes. */
+/** Accept admin JWT OR project api key for read-only meta routes. A
+ * console JWT is enforced with project ownership (the instance owner
+ * sees every project); anything else falls through to project auth
+ * (api key / end-user JWT). */
 async function requireAdminOrProject(req: Parameters<typeof requireProjectAccess>[0], ref: string) {
   const auth = req.headers.authorization || "";
   if (auth.startsWith("Bearer ")) {
-    try {
-      requireAdmin(req);
+    const decoded = jwt.decode(auth.slice("Bearer ".length)) as { role?: unknown } | null;
+    if (
+      decoded &&
+      (decoded.role === "owner" || decoded.role === "user" || decoded.role === "admin")
+    ) {
+      await requireConsoleProject(req, ref);
       return;
-    } catch {
-      // fall through to project auth
     }
   }
   await requireProjectAccess(req, ref);
@@ -100,9 +106,8 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // A column may declare references: {table, column, onDelete} to create a
   // foreign key inside this project (cross-project FKs are not supported).
   app.post("/api/v1/:ref/tables", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.name)) throw badRequest("invalid table name (only [a-z0-9_])");
     const table = body.name as string;
@@ -174,9 +179,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // Dropping a table also removes its row-level policies and its
   // table-scoped secrets, so nothing dangles after the drop.
   app.delete("/api/v1/:ref/tables/:table/schema", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     await getTableDef(ref, table);
     try {
       await pool.query(`DROP TABLE ${qi(schema(ref))}.${qi(table)}`);
@@ -204,9 +209,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // forge.project_tables is updated in the same transaction as the
   // ALTER TABLE, so the registry never disagrees with the real schema.
   app.post("/api/v1/:ref/tables/:table/columns", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     const existing = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
     const columns = validateColumns([body]);
@@ -248,9 +253,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/:ref/tables/:table/columns/:column (admin) — drop a column.
   app.delete("/api/v1/:ref/tables/:table/columns/:column", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table, column } = req.params as { ref: string; table: string; column: string };
     if (!isValidIdent(table) || !isValidIdent(column)) throw badRequest("invalid name");
+    const { admin } = await requireConsoleProject(req, ref);
     if (column === "id" || column === "created_at")
       throw badRequest(`column is reserved and cannot be dropped: ${column}`);
     const existing = await getTableDef(ref, table);

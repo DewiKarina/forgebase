@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject } from "../auth";
 import { badRequest } from "../util";
 
 /**
@@ -18,9 +18,8 @@ import { badRequest } from "../util";
  */
 export function registerLogRoutes(app: FastifyInstance): void {
   app.get("/api/v1/:ref/logs", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const q = (req.query || {}) as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const offsetRaw = Number(q.offset ?? 0);

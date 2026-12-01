@@ -88,7 +88,7 @@ def main():
             {"name": "done", "type": "boolean", "nullable": True}]},
         token=admin_token)
     check("create table via API", status in (200, 201), status)
-    sql_rows, err = admin.admin.sql("SELECT 1 AS one")
+    sql_rows, err = admin.admin.sql("SELECT 1 AS one", project_ref=ref)
     check("admin sql SELECT", err is None and sql_rows["rows"][0]["one"] == 1,
           err["message"] if err else "")
     inserted, err = fb.from_("todos").insert({"title": "Buy milk", "done": False})

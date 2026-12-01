@@ -242,8 +242,9 @@ async function requireOrgOwner(admin: AdminIdentity, orgId: string): Promise<voi
 async function requireProjectRead(
   admin: AdminIdentity,
   ref: string,
-): Promise<AdminProjectAccess> {
+): Promise<AdminProjectAccess | "global-owner"> {
   await getProjectByRef(ref);
+  if (admin.role === "owner") return "global-owner";
   const access = await getAdminProjectAccess(admin.id, ref);
   if (access === null) throw notFound("project not found");
   return access;
@@ -254,7 +255,7 @@ async function requireProjectRead(
 async function requireProjectWrite(
   admin: AdminIdentity,
   ref: string,
-): Promise<AdminProjectAccess> {
+): Promise<AdminProjectAccess | "global-owner"> {
   const access = await requireProjectRead(admin, ref);
   if (access === "org-viewer") throw viewerWriteForbidden();
   return access;
@@ -307,7 +308,12 @@ async function enforceAdminAccess(
   } catch {
     return; // not an admin JWT — the route's own auth decides
   }
-  if (payload.role !== "admin" || !payload.sub) return;
+  if (!payload.sub) return;
+  const role = String(payload.role || "");
+  if (role !== "admin" && role !== "owner" && role !== "user") return;
+  // The instance owner (role "owner", or the legacy "admin" claim)
+  // has full access to every project.
+  if (role === "owner" || role === "admin") return;
   const access = await getAdminProjectAccess(String(payload.sub), ref);
   if (access === null) throw notFound("project not found");
   if (access === "org-viewer" && !viewerWriteAllowed) throw viewerWriteForbidden();
@@ -625,9 +631,13 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     const body = (req.body || {}) as Record<string, unknown>;
     const orgId = body.org_id === null ? null : body.org_id;
+    // The instance owner may transfer any project; anyone else must
+    // own the project.
     const { rows } = await pool.query(
-      "SELECT id, ref, name, org_id, created_at FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2",
-      [ref, admin.id],
+      admin.role === "owner"
+        ? "SELECT id, ref, name, org_id, created_at FROM forge.projects WHERE ref = $1"
+        : "SELECT id, ref, name, org_id, created_at FROM forge.projects WHERE ref = $1 AND owner_admin_id = $2",
+      admin.role === "owner" ? [ref] : [ref, admin.id],
     );
     if (rows.length === 0) throw notFound("project not found");
     if (orgId !== null) {
@@ -850,9 +860,13 @@ function mcpAdminEmail(caller: McpCaller): string {
  * invoke_function. A management token is not accepted by those
  * routes, so mint a short-lived admin JWT for the same admin —
  * the caller already proved that identity with their token. */
-function mcpForwardAuth(req: FastifyRequest, caller: McpCaller): string {
+async function mcpForwardAuth(req: FastifyRequest, caller: McpCaller): Promise<string> {
   if (caller.kind === "admin") return req.headers.authorization || "";
-  return "Bearer " + signAdminToken({ id: caller.mgmt.adminId, email: caller.mgmt.email });
+  const { rows } = await pool.query("SELECT role FROM forge.admins WHERE id = $1", [
+    caller.mgmt.adminId,
+  ]);
+  const role = rows[0]?.role === "owner" ? "owner" : "user";
+  return "Bearer " + signAdminToken({ id: caller.mgmt.adminId, email: caller.mgmt.email, role });
 }
 
 function mcpToolResult(data: unknown): Record<string, unknown> {
@@ -955,6 +969,14 @@ async function callMcpTool(
   try {
     switch (name) {
       case "list_projects": {
+        // The instance owner sees every project.
+        if (caller.kind === "admin" && caller.admin.role === "owner") {
+          const { rows } = await pool.query(
+            `SELECT ref, name, created_at, 'owner' AS access
+               FROM forge.projects ORDER BY created_at DESC`,
+          );
+          return mcpToolResult(rows);
+        }
         const { rows } = await pool.query(
           `SELECT p.ref, p.name, p.created_at,
                   CASE WHEN p.owner_admin_id = $1 THEN 'owner' ELSE m.role END AS access
@@ -1015,7 +1037,8 @@ async function callMcpTool(
         if (typeof ref !== "string" || !isValidRef(ref))
           return mcpToolError("projectRef is required");
         await checkIpAllowed(req, ref);
-        const access = await getAdminProjectAccess(adminId, ref);
+        const isOwner = caller.kind === "admin" && caller.admin.role === "owner";
+        const access = isOwner ? "owner" : await getAdminProjectAccess(adminId, ref);
         if (access === null) return mcpToolError("project not found");
         if (name === "list_tables") {
           const { rows } = await pool.query(
@@ -1039,7 +1062,8 @@ async function callMcpTool(
         if (typeof sql !== "string" || !sql.trim())
           return mcpToolError("sql is required");
         await checkIpAllowed(req, ref);
-        const access = await getAdminProjectAccess(adminId, ref);
+        const isOwner = caller.kind === "admin" && caller.admin.role === "owner";
+        const access = isOwner ? "owner" : await getAdminProjectAccess(adminId, ref);
         if (access === null) return mcpToolError("project not found");
         // Viewers may only run read-only statements.
         if (
@@ -1053,7 +1077,7 @@ async function callMcpTool(
           method: "POST",
           url: "/api/v1/sql",
           headers: {
-            authorization: mcpForwardAuth(req, caller),
+            authorization: await mcpForwardAuth(req, caller),
             "content-type": "application/json",
             "x-forgebase-internal": "mcp",
           },
@@ -1073,7 +1097,8 @@ async function callMcpTool(
         if (typeof slug !== "string" || !slug.trim())
           return mcpToolError("slug is required");
         await checkIpAllowed(req, ref);
-        const access = await getAdminProjectAccess(adminId, ref);
+        const isOwner = caller.kind === "admin" && caller.admin.role === "owner";
+        const access = isOwner ? "owner" : await getAdminProjectAccess(adminId, ref);
         if (access === null) return mcpToolError("project not found");
         if (access === "org-viewer")
           return mcpToolError("viewer role is read-only: invoking functions is not allowed");
@@ -1086,7 +1111,7 @@ async function callMcpTool(
           method: "POST",
           url: `/functions/v1/${encodeURIComponent(ref)}/${encodeURIComponent(slug)}`,
           headers: {
-            authorization: mcpForwardAuth(req, caller),
+            authorization: await mcpForwardAuth(req, caller),
             "content-type": "application/json",
             "x-forgebase-internal": "mcp",
           },

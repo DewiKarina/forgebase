@@ -1305,6 +1305,73 @@ say "120. Python client (7.2): test-client.py ALL PASS against the live backend"
 python3 ../clients/forgebase-py/test-client.py --base "$BASE" --admin-token "$ADMIN_TOKEN" 2>&1 | tee -a "$LOG"
 if [ "${PIPESTATUS[0]}" != "0" ]; then echo "PYTHON CLIENT FAILED — test-client.py did not exit 0" | tee -a "$LOG"; exit 1; fi
 
+say "121. Public signup + account roles: new accounts are regular users, isolated per project, owner sees everything"
+ROLE_A=$(echo "$SIGNUP" | jq -r .user.role)
+echo "first account role: $ROLE_A" | tee -a "$LOG"
+# 121a. /auth/signup with a short password must fail 400 (min 12)
+SHORT_SIGNUP=$(curl -s -w '\nHTTP %{http_code}\n' -X POST $BASE/auth/signup -H 'Content-Type: application/json' -d '{"email":"short-signup@forgebase.local","password":"short"}')
+echo "$SHORT_SIGNUP" | tee -a "$LOG"; echo | tee -a "$LOG"
+if ! echo "$SHORT_SIGNUP" | grep -q "HTTP 400" || ! echo "$SHORT_SIGNUP" | grep -q "at least 12 characters"; then echo "SIGNUP FAILED — short password on /auth/signup did not return 400" | tee -a "$LOG"; exit 1; fi
+# 121b. public signup creates a regular user (an owner already exists by now)
+USERB_EMAIL="userb-$(date +%s)@forgebase.local"
+SIGNUP_B=$(curl -s -X POST $BASE/auth/signup -H 'Content-Type: application/json' -d "{\"email\":\"$USERB_EMAIL\",\"password\":\"UserBPass1234\"}")
+echo "$SIGNUP_B" | tee -a "$LOG"; echo | tee -a "$LOG"
+USERB_TOKEN=$(jget "$SIGNUP_B" .token)
+if [ -z "$USERB_TOKEN" ] || [ "$USERB_TOKEN" = "null" ]; then echo "SIGNUP FAILED — /auth/signup did not return a token" | tee -a "$LOG"; exit 1; fi
+if [ "$(echo "$SIGNUP_B" | jq -r .user.role)" != "user" ]; then echo "SIGNUP FAILED — public signup did not create a regular user" | tee -a "$LOG"; exit 1; fi
+# 121c. the legacy /auth/admin/signup alias also creates a regular user now, not an admin
+USERC_EMAIL="userc-$(date +%s)@forgebase.local"
+SIGNUP_C=$(curl -s -X POST $BASE/auth/admin/signup -H 'Content-Type: application/json' -d "{\"email\":\"$USERC_EMAIL\",\"password\":\"UserCPass123\"}")
+echo "$SIGNUP_C" | tee -a "$LOG"; echo | tee -a "$LOG"
+USERC_TOKEN=$(jget "$SIGNUP_C" .token)
+if [ "$(echo "$SIGNUP_C" | jq -r .user.role)" != "user" ]; then echo "SIGNUP FAILED — /auth/admin/signup still creates an admin" | tee -a "$LOG"; exit 1; fi
+# 121d. B creates their own project and uses it end to end
+PROJB=$(curl -s -X POST $BASE/projects -H "Authorization: Bearer $USERB_TOKEN" -H 'Content-Type: application/json' -d "{\"name\":\"User B Project $(date +%s)\"}")
+echo "$PROJB" | tee -a "$LOG"; echo | tee -a "$LOG"
+REFB=$(jget "$PROJB" .ref)
+if [ -z "$REFB" ] || [ "$REFB" = "null" ]; then echo "SIGNUP FAILED — user B could not create a project" | tee -a "$LOG"; exit 1; fi
+run "curl -s -w '\\nHTTP %{http_code}\\n' -X POST $BASE/api/v1/$REFB/tables -H \"Authorization: Bearer $USERB_TOKEN\" -H 'Content-Type: application/json' -d '{\"name\":\"notes\",\"columns\":[{\"name\":\"body\",\"type\":\"text\"}]}'"
+INSERT_B=$(curl -s -w '\nHTTP %{http_code}\n' -X POST $BASE/api/v1/$REFB/tables/notes -H "Authorization: Bearer $USERB_TOKEN" -H 'Content-Type: application/json' -d '{"body":"hello from B"}')
+echo "$INSERT_B" | tee -a "$LOG"; echo | tee -a "$LOG"
+if ! echo "$INSERT_B" | grep -q "HTTP 201"; then echo "SIGNUP FAILED — user B could not insert a row in their own project" | tee -a "$LOG"; exit 1; fi
+# 121e. isolation: a different regular user cannot see or touch B's project.
+# (When the first account is the owner, it is not a regular user, so the
+# legacy-signup account C plays the "other user" instead.)
+if [ "$ROLE_A" = "user" ]; then OTHER_TOKEN="$ADMIN_TOKEN"; else OTHER_TOKEN="$USERC_TOKEN"; fi
+GET_B_OTHER=$(curl -s -o /dev/null -w '%{http_code}' $BASE/projects/$REFB -H "Authorization: Bearer $OTHER_TOKEN")
+if [ "$GET_B_OTHER" != "404" ]; then echo "ISOLATION FAILED — another user read B's project (HTTP $GET_B_OTHER, expected 404)" | tee -a "$LOG"; exit 1; fi
+LIST_OTHER=$(curl -s $BASE/projects -H "Authorization: Bearer $OTHER_TOKEN")
+if echo "$LIST_OTHER" | grep -q "$REFB"; then echo "ISOLATION FAILED — B's project appears in another user's project list" | tee -a "$LOG"; exit 1; fi
+TABLE_B_OTHER=$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/v1/$REFB/tables -H "Authorization: Bearer $OTHER_TOKEN" -H 'Content-Type: application/json' -d '{"name":"intrude","columns":[]}')
+if [ "$TABLE_B_OTHER" != "404" ]; then echo "ISOLATION FAILED — another user created a table in B's project (HTTP $TABLE_B_OTHER, expected 404)" | tee -a "$LOG"; exit 1; fi
+SECRET_B_OTHER=$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/v1/$REFB/secrets -H "Authorization: Bearer $OTHER_TOKEN")
+if [ "$SECRET_B_OTHER" != "404" ]; then echo "ISOLATION FAILED — another user listed B's secrets (HTTP $SECRET_B_OTHER, expected 404)" | tee -a "$LOG"; exit 1; fi
+SQL_B_OTHER=$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/v1/sql -H "Authorization: Bearer $OTHER_TOKEN" -H 'Content-Type: application/json' -d "{\"sql\":\"SELECT 1\",\"projectRef\":\"$REFB\"}")
+if [ "$SQL_B_OTHER" != "404" ]; then echo "ISOLATION FAILED — another user ran SQL against B's project (HTTP $SQL_B_OTHER, expected 404)" | tee -a "$LOG"; exit 1; fi
+# 121f. the owner sees everything. When the first account is the owner,
+# prove it live; otherwise prove via the database that exactly one owner
+# exists and it is the earliest account (migration 012 promotion).
+if [ "$ROLE_A" = "owner" ]; then
+  OWNER_GET=$(curl -s -o /dev/null -w '%{http_code}' $BASE/projects/$REFB -H "Authorization: Bearer $ADMIN_TOKEN")
+  if [ "$OWNER_GET" != "200" ]; then echo "OWNER FAILED — the owner could not read B's project (HTTP $OWNER_GET, expected 200)" | tee -a "$LOG"; exit 1; fi
+  OWNER_LIST=$(curl -s $BASE/projects -H "Authorization: Bearer $ADMIN_TOKEN")
+  if ! echo "$OWNER_LIST" | grep -q "$REFB"; then echo "OWNER FAILED — B's project missing from the owner's project list" | tee -a "$LOG"; exit 1; fi
+else
+  if command -v psql >/dev/null && [ -f .env ]; then
+    DB_URL=$(grep -E '^DATABASE_URL=' .env | cut -d= -f2-)
+    OWNER_COUNT=$(psql "$DB_URL" -t -A -c "SELECT count(*) FROM forge.admins WHERE role='owner'")
+    OWNER_EARLIEST=$(psql "$DB_URL" -t -A -c "SELECT count(*) FROM forge.admins WHERE role='owner' AND id = (SELECT id FROM forge.admins ORDER BY created_at ASC LIMIT 1)")
+    echo "owner count: $OWNER_COUNT, earliest-is-owner: $OWNER_EARLIEST" | tee -a "$LOG"
+    if [ "$OWNER_COUNT" != "1" ] || [ "$OWNER_EARLIEST" != "1" ]; then echo "OWNER FAILED — expected exactly one owner (the earliest account), got count=$OWNER_COUNT earliest=$OWNER_EARLIEST" | tee -a "$LOG"; exit 1; fi
+  else
+    echo "owner-count check skipped (no psql/.env); first account is a regular user, owner is a pre-existing account" | tee -a "$LOG"
+  fi
+fi
+# cleanup B's project (as B — another user must not be able to delete it)
+DEL_B_OTHER=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE $BASE/projects/$REFB -H "Authorization: Bearer $OTHER_TOKEN")
+if [ "$DEL_B_OTHER" != "404" ]; then echo "ISOLATION FAILED — another user deleted B's project (HTTP $DEL_B_OTHER, expected 404)" | tee -a "$LOG"; exit 1; fi
+run "curl -s -w '\\nHTTP %{http_code}\\n' -X DELETE $BASE/projects/$REFB -H \"Authorization: Bearer $USERB_TOKEN\""
+
 say "58. Cleanup: delete project"
 run "curl -s -w '\nHTTP %{http_code}\n' -X DELETE $BASE/projects/$REF -H \"Authorization: Bearer $ADMIN_TOKEN\""
 run "curl -s -w '\nHTTP %{http_code}\n' -X DELETE $BASE/api/v1/organizations/$ORG_ID -H \"Authorization: Bearer $ADMIN_TOKEN\""

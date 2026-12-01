@@ -6,6 +6,7 @@ import { pipeline } from "stream/promises";
 import { pool } from "../db";
 import {
   requireAdmin,
+  requireConsoleProject,
   requireProjectAccess,
   getProjectByRef,
   type ProjectIdentity,
@@ -124,9 +125,8 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   // ---- 3.2 Storage policies ----
   // GET /storage/v1/:ref/policies (admin) — all policies for the project
   app.get("/storage/v1/:ref/policies", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT id, project_ref, bucket, role, can_read, can_write, created_at
          FROM forge.storage_policies WHERE project_ref = $1 ORDER BY bucket, role`,
@@ -137,9 +137,8 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
 
   // GET /storage/v1/:ref/buckets/:bucket/policies (admin)
   app.get("/storage/v1/:ref/buckets/:bucket/policies", async (req) => {
-    requireAdmin(req);
     const { ref, bucket } = req.params as { ref: string; bucket: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     await requireBucket(ref, bucket);
     const { rows } = await pool.query(
       `SELECT id, project_ref, bucket, role, can_read, can_write, created_at
@@ -152,9 +151,8 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   // POST /storage/v1/:ref/buckets/:bucket/policies (admin)
   // {role: anon|authenticated, can_read?, can_write?} — upsert per (bucket, role)
   app.post("/storage/v1/:ref/buckets/:bucket/policies", async (req, reply) => {
-    requireAdmin(req);
     const { ref, bucket } = req.params as { ref: string; bucket: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     await requireBucket(ref, bucket);
     const body = (req.body || {}) as Record<string, unknown>;
     if (body.role !== "anon" && body.role !== "authenticated") {
@@ -177,13 +175,12 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   app.delete(
     "/storage/v1/:ref/buckets/:bucket/policies/:id",
     async (req, reply) => {
-      requireAdmin(req);
       const { ref, bucket, id } = req.params as {
         ref: string;
         bucket: string;
         id: string;
       };
-      await getProjectByRef(ref);
+      await requireConsoleProject(req, ref);
       const { rowCount } = await pool.query(
         "DELETE FROM forge.storage_policies WHERE id = $1 AND project_ref = $2 AND bucket = $3",
         [id, ref, bucket],

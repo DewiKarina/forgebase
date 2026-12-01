@@ -7,7 +7,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Studio polish + Python client (Supabase parity priority 8, final batch,
+- Public signup + account roles (migration `012_account_roles.sql`): `POST /auth/signup` (password 12+ characters) creates a regular user account — anyone can sign up and use the dashboard, like Supabase. `forge.admins.role` is `owner` (the seeded admin, or the earliest account on existing installs, or the first signup when no owner exists) or `user`. The owner sees and manages every project; regular users only see and manage their own projects (plus org projects they belong to). Ownership is enforced server-side on every project route (`requireConsoleProject` in `auth.ts`, plus the `enforceProjectGuards` preHandler hook and `requireProjectAccess`): non-members get 404, org viewers get 403 on writes. `POST /auth/admin/signup` is kept as a legacy alias and now also creates a regular user (it used to mint a full admin for anyone who called it). The SQL editor requires a `projectRef` from regular users and never lets them touch the `forge` schema; the audit log is scoped to the caller's accessible projects. Extensions/roles stay available to any console account (they are instance-level, allowlisted, and cannot expose another account's project data).
   migration `011_studio.sql`, E2E steps 116–120): Table Editor spreadsheet
   view (8.2 — server-side text search `?search=` across all columns (new
   row-list param, ILIKE on the text cast, `%`/`_` escaped), per-column

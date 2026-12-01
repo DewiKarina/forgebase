@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject } from "../auth";
 import { badRequest, notFound, isValidIdent, isValidIdentLoose } from "../util";
 import { logAudit } from "./audit";
 
@@ -13,9 +13,8 @@ import { logAudit } from "./audit";
 export function registerSecretRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/secrets (admin) — list key names only, never values
   app.get("/api/v1/:ref/secrets", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT key, table_name, created_at, true AS has_value
          FROM forge.project_secrets WHERE project_ref = $1 ORDER BY key`,
@@ -26,9 +25,8 @@ export function registerSecretRoutes(app: FastifyInstance): void {
 
   // POST /api/v1/:ref/secrets (admin) {key, value, table_name?} — set/upsert
   app.post("/api/v1/:ref/secrets", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdentLoose(body.key))
       throw badRequest("invalid secret key (only [a-zA-Z0-9_])");
@@ -54,9 +52,9 @@ export function registerSecretRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/:ref/secrets/:key (admin)
   app.delete("/api/v1/:ref/secrets/:key", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, key } = req.params as { ref: string; key: string };
     if (!isValidIdentLoose(key)) throw badRequest("invalid secret key");
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.project_secrets WHERE project_ref = $1 AND key = $2 RETURNING key",
       [ref, key],

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject } from "../auth";
 import { badRequest, isValidRef } from "../util";
 import { logAudit } from "./audit";
 
@@ -48,16 +48,27 @@ export function registerSqlRoutes(app: FastifyInstance): void {
       throw badRequest("write/DDL statements require {allowWrite:true}");
 
     // The internal `forge` schema (admins, projects, keys, policies) may
-    // only be read, never written or dropped.
+    // only be read, never written or dropped — and regular users may not
+    // touch it at all (it holds every project's keys).
     if (FORGE_SCHEMA_RE.test(sql) && !readOnly) {
       throw badRequest("queries must not write to the internal forge schema");
+    }
+    if (FORGE_SCHEMA_RE.test(sql) && admin.role !== "owner") {
+      throw badRequest("queries must not touch the internal forge schema");
     }
 
     let projectRef: string | null = null;
     if (body.projectRef !== undefined && body.projectRef !== null) {
       if (!isValidRef(body.projectRef)) throw badRequest("invalid projectRef");
       projectRef = body.projectRef as string;
-      await getProjectByRef(projectRef); // 404 if the project does not exist
+      // 404 when the caller may not use this project (ownership/org).
+      // Read-only SELECTs need only read access (org viewers may run
+      // them); writes need write access.
+      await requireConsoleProject(req, projectRef, !readOnly);
+    } else if (admin.role !== "owner") {
+      // Regular users must name a project they own: without one, the
+      // query would run against the shared schemas.
+      throw badRequest("projectRef is required (only the instance owner may run SQL without a project)");
     }
 
     const client = await pool.connect();

@@ -61,7 +61,7 @@ const tableRes = await fetch(`${BASE}/api/v1/${ref}/tables`, {
   }),
 });
 check("create table via API", tableRes.ok, tableRes.status);
-const { data: sqlRows, error: sqlErr } = await admin.admin.sql("SELECT 1 AS one", {});
+const { data: sqlRows, error: sqlErr } = await admin.admin.sql("SELECT 1 AS one", { projectRef: ref });
 check("admin sql SELECT", !sqlErr && sqlRows?.rows?.[0]?.one === 1, sqlErr?.message || "");
 const { data: inserted, error: insErr } = await fb
   .from("todos")

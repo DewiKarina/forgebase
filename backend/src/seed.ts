@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   }
   const hash = await hashPassword(password);
   const { rows } = await pool.query(
-    "INSERT INTO forge.admins (email, password_hash) VALUES ($1,$2) RETURNING id, email, created_at",
+    "INSERT INTO forge.admins (email, password_hash, role) VALUES ($1,$2,'owner') RETURNING id, email, created_at",
     [email, hash],
   );
   // eslint-disable-next-line no-console

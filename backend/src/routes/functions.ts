@@ -4,7 +4,7 @@ import * as crypto from "crypto";
 import * as uuidLib from "uuid";
 import dayjs from "dayjs";
 import { pool } from "../db";
-import { requireAdmin, requireProjectAccess, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
 import { badRequest, notFound, isValidIdent } from "../util";
 import { config } from "../env";
 import { getProjectSecrets } from "./secrets";
@@ -554,9 +554,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
   // Every deploy appends a version row (5.7); the version number is
   // returned so the dashboard can show the history.
   app.post("/functions/v1/:ref", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.slug)) throw badRequest("invalid slug (only [a-z0-9_])");
     if (typeof body.code !== "string" || !body.code.trim())
@@ -595,9 +594,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref (admin) — list deployed functions
   app.get("/functions/v1/:ref", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT f.slug, f.updated_at,
               (SELECT MAX(version) FROM forge.function_versions v
@@ -612,9 +610,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/schedules (admin) — list all schedules + last/next run
   app.get("/functions/v1/:ref/schedules", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT slug, cron, active, last_run_at, last_status, last_error, next_run_at, updated_at
          FROM forge.function_schedules WHERE project_ref = $1 ORDER BY slug`,
@@ -625,9 +622,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/:slug/versions (admin) — version history, newest first
   app.get("/functions/v1/:ref/:slug/versions", async (req) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT version, created_by, created_at, length(code) AS code_length
          FROM forge.function_versions
@@ -639,13 +635,12 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/:slug/versions/:version (admin) — one version's code
   app.get("/functions/v1/:ref/:slug/versions/:version", async (req) => {
-    requireAdmin(req);
     const { ref, slug, version } = req.params as {
       ref: string;
       slug: string;
       version: string;
     };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT version, code, created_by, created_at FROM forge.function_versions
         WHERE project_ref = $1 AND slug = $2 AND version = $3`,
@@ -658,13 +653,12 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
   // POST /functions/v1/:ref/:slug/versions/:version/rollback (admin) —
   // deploy the old code as a NEW version; history is never mutated.
   app.post("/functions/v1/:ref/:slug/versions/:version/rollback", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, slug, version } = req.params as {
       ref: string;
       slug: string;
       version: string;
     };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT code FROM forge.function_versions WHERE project_ref = $1 AND slug = $2 AND version = $3",
       [ref, slug, Number(version)],
@@ -702,9 +696,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/:slug/logs (admin) — stored console output, newest first
   app.get("/functions/v1/:ref/:slug/logs", async (req) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { limit, offset } = parsePagination(req);
     const q = (req.query || {}) as Record<string, unknown>;
     const level = typeof q.level === "string" ? q.level : null;
@@ -729,9 +722,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/:slug/runs (admin) — invocation records, newest first
   app.get("/functions/v1/:ref/:slug/runs", async (req) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { limit, offset } = parsePagination(req);
     const total = await pool.query(
       "SELECT COUNT(*)::int AS count FROM forge.function_runs WHERE project_ref = $1 AND slug = $2",
@@ -748,9 +740,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // GET /functions/v1/:ref/:slug/schedule (admin) — one function's schedule
   app.get("/functions/v1/:ref/:slug/schedule", async (req) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT slug, cron, active, last_run_at, last_status, last_error, next_run_at, updated_at
          FROM forge.function_schedules WHERE project_ref = $1 AND slug = $2`,
@@ -762,9 +753,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // POST /functions/v1/:ref/:slug/schedule (admin) {cron, active?} — set/replace schedule
   app.post("/functions/v1/:ref/:slug/schedule", async (req, reply) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const fn = await pool.query(
       "SELECT 1 FROM forge.functions WHERE project_ref = $1 AND slug = $2",
       [ref, slug],
@@ -790,9 +780,8 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
 
   // DELETE /functions/v1/:ref/:slug/schedule (admin) — clear the schedule
   app.delete("/functions/v1/:ref/:slug/schedule", async (req, reply) => {
-    requireAdmin(req);
     const { ref, slug } = req.params as { ref: string; slug: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.function_schedules WHERE project_ref = $1 AND slug = $2 RETURNING slug",
       [ref, slug],

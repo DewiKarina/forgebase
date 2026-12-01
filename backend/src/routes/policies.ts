@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getProjectByRef, type ProjectRole } from "../auth";
+import { requireAdmin, requireConsoleProject, type ProjectRole } from "../auth";
 import { badRequest, notFound, isValidIdent, qi, ApiError } from "../util";
 import { logAudit } from "./audit";
 
@@ -91,10 +91,9 @@ export async function policyFilterWhere(
 export function registerPolicyRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/tables/:table/policies (admin) — list policies
   app.get("/api/v1/:ref/tables/:table/policies", async (req) => {
-    requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       `SELECT id, role, operation, allowed, filter_column, filter_value, created_at
          FROM forge.table_policies
@@ -107,10 +106,9 @@ export function registerPolicyRoutes(app: FastifyInstance): void {
 
   // POST /api/v1/:ref/tables/:table/policies (admin) — create/upsert one policy
   app.post("/api/v1/:ref/tables/:table/policies", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table } = req.params as { ref: string; table: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const role = body.role as string;
     const operation = body.operation as string;
@@ -146,9 +144,9 @@ export function registerPolicyRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/:ref/tables/:table/policies/:id (admin)
   app.delete("/api/v1/:ref/tables/:table/policies/:id", async (req, reply) => {
-    const admin = requireAdmin(req);
     const { ref, table, id } = req.params as { ref: string; table: string; id: string };
     if (!isValidIdent(table)) throw badRequest("invalid table name");
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.table_policies WHERE id = $1 AND project_ref = $2 AND table_name = $3 RETURNING id, role, operation",
       [id, ref, table],

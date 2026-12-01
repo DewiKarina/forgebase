@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 
 export type Route =
   | { name: 'home' }
+  | { name: 'login' }
   | { name: 'projects' }
   | { name: 'organizations' }
   | { name: 'audit' }
@@ -62,6 +63,7 @@ export function parseRoute(hash: string): Route {
   const path = (hash.startsWith('#') ? hash.slice(1) : hash) || '/';
   const parts = path.split('/').filter(Boolean);
   if (parts.length === 0) return { name: 'home' };
+  if (parts[0] === 'login') return { name: 'login' };
   if (parts[0] === 'projects') return { name: 'projects' };
   if (parts[0] === 'organizations') return { name: 'organizations' };
   if (parts[0] === 'audit') return { name: 'audit' };

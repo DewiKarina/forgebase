@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
-import { requireAdmin, getProjectByRef } from "../auth";
+import { requireAdmin, requireConsoleProject } from "../auth";
 import { badRequest, ApiError } from "../util";
 import { logAudit } from "./audit";
 
@@ -123,9 +123,8 @@ export async function enforceStorageSettings(
 export function registerProjectSettingsRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/settings (admin) — merged settings incl. defaults.
   app.get("/api/v1/:ref/settings", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     return getProjectSettings(ref);
   });
 
@@ -133,9 +132,8 @@ export function registerProjectSettingsRoutes(app: FastifyInstance): void {
   //   max_upload_bytes?, default_bucket_public?} — partial update, returns
   // the merged settings.
   app.put("/api/v1/:ref/settings", async (req) => {
-    const admin = requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const patch = validateSettingsPatch(body);
     if (Object.keys(patch).length === 0)

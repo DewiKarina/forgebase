@@ -22,6 +22,7 @@ together.
 
 | Feature | What you get |
 |---------|--------------|
+| Public landing page | Visitors see a public page at `/` with the real feature list and a live status line from `GET /health`. The admin login lives at `#/login`; the admin console stays behind login. No fake testimonials, counts or prices anywhere. |
 | Projects | Create, list, and delete projects. Each project is a PostgreSQL schema (`p_<slug>`) with its own API key (`fbk_…`), anon key, and JWT secret. |
 | Database | Create tables via API or dashboard; automatic REST CRUD with filtering (`col=eq.val`, `ne`/`gt`/`gte`/`lt`/`lte`/`like`), server-side substring search (`?search=` across all columns), sorting, column selection, and pagination. Server-side type validation. Types include `vector` (with dimensions) when the `vector` extension is enabled. The Table Editor is a spreadsheet view: filter/sort server-side, click a cell to edit it in place. |
 | Database webhooks | On INSERT/UPDATE/DELETE, POST `{event, project, table, record, old_record}` to a configured URL with an HMAC-SHA256 signature header, 3 retries, and a delivery log — never failing the original write. |
@@ -34,7 +35,7 @@ together.
 | Column privileges | Per-column read/write grants per role (`anon`/`authenticated`): denied reads strip the column from results, denied writes are a 400 naming the column. |
 | Extensions & roles | Enable/disable an allowlisted set of Postgres extensions; list/create/drop database roles (database-global, never superuser). |
 | Saved SQL queries | Save named SQL snippets per admin (optionally per project) and load/run/delete them from the SQL Editor. |
-| Auth | Admin signup/login (bcrypt, JWT access 15 min + rotating refresh 7 days). Per-project end-user signup/login with project-scoped JWTs. Password recovery (single-use emailed token, 1 h), magic links, MFA TOTP for end users, ban/unban + password/metadata management, session list + revoke, editable email templates, auth hooks that call edge functions, optional Turnstile/hCaptcha on signup/login. Mail via SMTP (nodemailer) or queued in the outbox when SMTP is unset. |
+| Auth | Public signup (`POST /auth/signup`, password 12+ chars) — anyone can create an account and use the dashboard, like Supabase. Accounts have a role: the instance `owner` (seeded admin, or the first account when no owner exists) sees and manages every project; regular `user` accounts only see and manage their own projects (plus org projects they belong to). Ownership is enforced server-side on every project route (non-members get 404, org viewers get 403 on writes); `POST /auth/admin/signup` is a legacy alias that now also creates a regular user. Console JWT access 15 min + rotating refresh 7 days. Per-project end-user signup/login with project-scoped JWTs. Password recovery (single-use emailed token, 1 h), magic links, MFA TOTP for end users, ban/unban + password/metadata management, session list + revoke, editable email templates, auth hooks that call edge functions, optional Turnstile/hCaptcha on signup/login. Mail via SMTP (nodemailer) or queued in the outbox when SMTP is unset. |
 | GitHub sign-in | Optional admin sign-in with GitHub (`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` / `GITHUB_REDIRECT_URI`); returns 501 when unconfigured, never a fake login. |
 | Storage | Buckets (public/private), multipart upload to local disk, metadata in PostgreSQL, key-gated private downloads, file listing and deletion. Signed URLs (time-limited HMAC download links for private buckets), per-bucket storage policies by role (anon/authenticated, enforced on download/list/upload/delete), on-the-fly image resize/format via `sharp` (`?width=&height=&format=`), resumable chunked uploads with resume (dashboard uses them for files over 1 MB), a minimal S3-compatible endpoint (`/s3/v1/:ref/`, real SigV4 auth), and file metadata search (`?search=&mime=&min_size=&max_size=`). CDN is not included (needs an edge network; put any CDN in front). |
 | Realtime | WebSocket subscriptions with `INSERT`/`UPDATE`/`DELETE` change events (via PostgreSQL `LISTEN`/`NOTIFY` with a write-path broadcast fallback), plus Broadcast rooms, Presence tracking, `private:*` channel authorization, RLS enforcement on table subscriptions, and DB changes rebroadcast on `db:<table>`. |
@@ -165,7 +166,7 @@ the note above describes the platform feature, not a tested setup.
 Base URL `http://localhost:3000`. The full contract is in `SPEC.md`
 section 4; the API reference is in `backend/README.md`.
 
-- Admin: `POST /auth/admin/signup|login`, `POST /auth/refresh`,
+- Admin: `POST /auth/signup` (public signup, regular user), `POST /auth/admin/signup|login` (legacy signup alias + login), `POST /auth/refresh`,
   `POST /projects`, `GET /projects`, `DELETE /projects/:ref`,
   `GET /projects/:ref/keys`, `POST /projects/:ref/keys/rotate`,
   `GET /api/v1/audit`

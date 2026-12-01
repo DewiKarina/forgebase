@@ -7,6 +7,7 @@ import sharp from "sharp";
 import { pool } from "../db";
 import {
   requireAdmin,
+  requireConsoleProject,
   requireProjectAccess,
   getProjectByRef,
   type ProjectIdentity,
@@ -182,9 +183,8 @@ function parseTransformParams(query: Record<string, unknown>): TransformParams |
 export function registerStorageRoutes(app: FastifyInstance): void {
   // POST /storage/v1/:ref/buckets (admin) {name, public} — create bucket
   app.post("/storage/v1/:ref/buckets", async (req, reply) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     if (!isValidIdent(body.name)) throw badRequest("invalid bucket name (only [a-z0-9_])");
     const name = body.name as string;
@@ -204,9 +204,8 @@ export function registerStorageRoutes(app: FastifyInstance): void {
 
   // GET /storage/v1/:ref/buckets (admin) — list buckets
   app.get("/storage/v1/:ref/buckets", async (req) => {
-    requireAdmin(req);
     const { ref } = req.params as { ref: string };
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT id, project_ref, name, public, created_at FROM forge.buckets WHERE project_ref = $1 ORDER BY created_at",
       [ref],

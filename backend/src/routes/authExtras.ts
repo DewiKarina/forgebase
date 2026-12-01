@@ -7,6 +7,7 @@ import {
   hashPassword,
   getProjectByRef,
   requireAdmin,
+  requireConsoleProject,
   requireEndUser,
   issueUserSession,
   type ProjectIdentity,
@@ -527,8 +528,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   // ---- 2.13 Email templates (admin) ---------------------------------
   app.get("/api/v1/:ref/email-templates", async (req) => {
     const { ref } = req.params as { ref: string };
-    requireAdmin(req);
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT kind, subject, body, updated_at FROM forge.email_templates WHERE project_ref = $1",
       [ref],
@@ -544,8 +544,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/email-templates", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const kind = body.kind as string;
     if (kind !== "confirm" && kind !== "reset" && kind !== "magic")
@@ -567,8 +566,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.delete("/api/v1/:ref/email-templates/:kind", async (req, reply) => {
     const { ref, kind } = req.params as { ref: string; kind: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     if (kind !== "confirm" && kind !== "reset" && kind !== "magic")
       throw badRequest("kind must be confirm, reset or magic");
     await pool.query("DELETE FROM forge.email_templates WHERE project_ref = $1 AND kind = $2", [
@@ -582,8 +580,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   // ---- Outbox (admin, dev mode) --------------------------------------
   app.get("/api/v1/:ref/outbox", async (req) => {
     const { ref } = req.params as { ref: string };
-    requireAdmin(req);
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 0), 100) : 50;
@@ -598,8 +595,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   // ---- 2.9 Auth hooks (admin) -----------------------------------------
   app.get("/api/v1/:ref/auth-hooks", async (req) => {
     const { ref } = req.params as { ref: string };
-    requireAdmin(req);
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "SELECT id, event, function_slug, created_at FROM forge.auth_hooks WHERE project_ref = $1 ORDER BY event, function_slug",
       [ref],
@@ -609,8 +605,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/auth-hooks", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const event = body.event as string;
     if (event !== "signup" && event !== "login" && event !== "password_reset")
@@ -635,8 +630,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.delete("/api/v1/:ref/auth-hooks/:id", async (req, reply) => {
     const { ref, id } = req.params as { ref: string; id: string };
-    const admin = requireAdmin(req);
-    await getProjectByRef(ref);
+    const { admin } = await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
       "DELETE FROM forge.auth_hooks WHERE id = $1 AND project_ref = $2 RETURNING id",
       [id, ref],
@@ -648,8 +642,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   app.get("/api/v1/:ref/auth-hook-deliveries", async (req) => {
     const { ref } = req.params as { ref: string };
-    requireAdmin(req);
-    await getProjectByRef(ref);
+    await requireConsoleProject(req, ref);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 0), 100) : 50;
@@ -671,7 +664,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     const q = req.query as Record<string, string | undefined>;
     let admin: { id: string; email: string } | null = null;
     try {
-      admin = requireAdmin(req);
+      admin = (await requireConsoleProject(req, ref)).admin;
     } catch {
       admin = null;
     }
@@ -701,7 +694,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     await getProjectByRef(ref);
     let admin: { id: string; email: string } | null = null;
     try {
-      admin = requireAdmin(req);
+      admin = (await requireConsoleProject(req, ref)).admin;
     } catch {
       admin = null;
     }

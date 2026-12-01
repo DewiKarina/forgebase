@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireAdmin } from "../auth";
+import { requireAdmin, getAccessibleProjectRefs } from "../auth";
 
 /**
  * Audit log for admin writes. Every admin write (table create/drop/alter,
@@ -156,7 +156,7 @@ export function registerAuditRoutes(app: FastifyInstance): void {
   // GET /api/v1/audit (admin, paginated) — newest first.
   // Optional ?project_ref= filter.
   app.get("/api/v1/audit", async (req) => {
-    requireAdmin(req);
+    const admin = requireAdmin(req);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const offsetRaw = Number(q.offset ?? 0);
@@ -164,6 +164,13 @@ export function registerAuditRoutes(app: FastifyInstance): void {
     const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
     const where: string[] = [];
     const params: unknown[] = [];
+    // Regular users only see audit entries for projects they can access;
+    // the instance owner sees everything.
+    if (admin.role !== "owner") {
+      const refs = await getAccessibleProjectRefs(admin);
+      params.push(refs);
+      where.push(`project_ref = ANY($${params.length})`);
+    }
     if (typeof q.project_ref === "string" && q.project_ref) {
       params.push(q.project_ref);
       where.push(`project_ref = $${params.length}`);
