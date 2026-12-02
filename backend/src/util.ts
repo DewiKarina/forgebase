@@ -249,9 +249,12 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
   }
 }
 
-/** Parse a query filter value `eq.<val>` (also supports ne/gt/gte/lt/lte/like). */
+/** Parse a query filter value `eq.<val>` (also ne/gt/gte/lt/lte/like/
+ * ilike/in/is). `in` takes a comma list (`in.(a,b)` is also accepted by
+ * the logic parser — the parens are stripped there); `is` takes one of
+ * null/not_null/true/false. */
 export function parseFilter(raw: string): { op: string; value: string } {
-  const m = raw.match(/^(eq|ne|gt|gte|lt|lte|like)\.(.*)$/s);
+  const m = raw.match(/^(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s);
   if (!m) throw badRequest(`invalid filter value: ${raw}`);
   return { op: m[1], value: m[2] };
 }
@@ -264,7 +267,169 @@ export const OP_SQL: Record<string, string> = {
   lt: "<",
   lte: "<=",
   like: "LIKE",
+  ilike: "ILIKE",
 };
+
+/** All filter operators accepted in `?col=<op>.<val>` and in logic
+ * expressions (`?or=(...)`). `in`/`is` have no binary SQL operator —
+ * columnFilterSql builds their SQL specially. */
+export const FILTER_OPS = [
+  "eq",
+  "ne",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "like",
+  "ilike",
+  "in",
+  "is",
+] as const;
+
+/** Split an `in` filter value into elements, accepting both `a,b` and
+ * the PostgREST form `(a,b)`. Text values containing a comma cannot be
+ * expressed with `in` — use repeated `or` terms instead. */
+export function splitInValues(value: string): string[] {
+  let v = value;
+  if (v.startsWith("(") && v.endsWith(")") && v.length >= 2) v = v.slice(1, -1);
+  return v === "" ? [] : v.split(",");
+}
+
+/**
+ * Build the SQL fragment for one `<col>=<op>.<val>` filter, appending
+ * bound parameters to `params`. Every user value travels as a bound
+ * parameter — never interpolated into the SQL string — so a value like
+ * `x' OR '1'='1` is just a string literal Postgres compares against.
+ * `in` expands to one placeholder per element (1..100); `is` needs no
+ * parameter at all (`IS NULL` / `IS NOT NULL` / `IS TRUE` / `IS FALSE`).
+ */
+export function columnFilterSql(
+  col: ColumnDef,
+  op: string,
+  value: string,
+  params: unknown[],
+): string {
+  validateFilterValue(col, op, value);
+  const q = qi(col.name);
+  if (op === "is") {
+    switch (value) {
+      case "null":
+        return `${q} IS NULL`;
+      case "not_null":
+        return `${q} IS NOT NULL`;
+      case "true":
+        return `${q} IS TRUE`;
+      case "false":
+        return `${q} IS FALSE`;
+      default:
+        throw badRequest(`invalid is value: ${value}`);
+    }
+  }
+  if (op === "in") {
+    const placeholders = splitInValues(value).map((p) => {
+      params.push(p);
+      return `$${params.length}`;
+    });
+    return `${q} IN (${placeholders.join(", ")})`;
+  }
+  params.push(value);
+  return `${q} ${OP_SQL[op]} $${params.length}`;
+}
+
+/** Split a comma list at paren depth 0 (commas inside `(...)` stay put,
+ * so `in.(a,b)` survives as one term). */
+function splitTopLevel(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of s) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth--;
+    if (ch === "," && depth === 0) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur !== "") out.push(cur);
+  return out.map((t) => t.trim()).filter(Boolean);
+}
+
+/**
+ * Parse a PostgREST-style logic expression into a parameterized SQL
+ * fragment: `or(a.eq.1,b.eq.2)`, `and(a.gt.1,a.lt.9)`, `not(a.eq.1)`,
+ * nested arbitrarily (`or(and(...),not(...))`). Leaf terms are
+ * `<col>.<op>.<val>` with any operator from FILTER_OPS. Column names
+ * are checked against `filterDefs`, values are validated and bound as
+ * parameters — the expression grammar admits no raw SQL.
+ */
+export function logicFilterSql(
+  expr: string,
+  filterDefs: Map<string, ColumnDef>,
+  params: unknown[],
+): string {
+  const trimmed = expr.trim();
+  const m = trimmed.match(/^(or|and|not)\((.*)\)$/s);
+  if (m) {
+    const terms = splitTopLevel(m[2]);
+    if (terms.length === 0) throw badRequest(`empty ${m[1]} filter`);
+    if (m[1] === "not") {
+      if (terms.length !== 1)
+        throw badRequest("not(...) takes exactly one expression");
+      return `NOT (${logicFilterSql(terms[0], filterDefs, params)})`;
+    }
+    const joiner = m[1] === "or" ? " OR " : " AND ";
+    return `(${terms.map((t) => logicFilterSql(t, filterDefs, params)).join(joiner)})`;
+  }
+  const leaf = trimmed.match(
+    /^([a-z0-9_]+)\.(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s,
+  );
+  if (!leaf) throw badRequest(`invalid filter expression: ${trimmed}`);
+  const col = filterDefs.get(leaf[1]);
+  if (!col) throw badRequest(`unknown filter column: ${leaf[1]}`);
+  return columnFilterSql(col, leaf[2], leaf[3], params);
+}
+
+/** Query-param keys that are never column filters. */
+export const NON_FILTER_KEYS = ["limit", "offset", "order", "select", "search"];
+
+/**
+ * Turn every filter-bearing query param into SQL fragments, appending
+ * bound parameters to `params`. Handles both plain `<col>=<op>.<val>`
+ * params and the logic params `or`/`and`/`not` (see logicFilterSql).
+ * `skipKeys` adds caller-specific non-filter params (e.g. `embed`).
+ */
+export function appendQueryFilters(
+  q: Record<string, string | string[] | undefined>,
+  filterDefs: Map<string, ColumnDef>,
+  params: unknown[],
+  skipKeys: string[] = [],
+): string[] {
+  const where: string[] = [];
+  const skip = new Set([...NON_FILTER_KEYS, ...skipKeys]);
+  for (const [key, raw] of Object.entries(q)) {
+    if (skip.has(key)) continue;
+    if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
+    if (key === "or" || key === "and" || key === "not") {
+      // The query value is the parenthesised list, e.g.
+      // ?or=(a.eq.1,b.eq.2) -> raw "(a.eq.1,b.eq.2)"; prefix the
+      // keyword to get a full expression. A bare list without parens
+      // is also accepted (?or=a.eq.1,b.eq.2).
+      const expr = raw.startsWith("(")
+        ? `${key}${raw}`
+        : /^(or|and|not)\(/s.test(raw)
+          ? raw
+          : `${key}(${raw})`;
+      where.push(logicFilterSql(expr, filterDefs, params));
+      continue;
+    }
+    if (!filterDefs.has(key)) throw badRequest(`unknown filter column: ${key}`);
+    const { op, value } = parseFilter(raw);
+    where.push(columnFilterSql(filterDefs.get(key)!, op, value, params));
+  }
+  return where;
+}
 
 /** UUID format (also used for the implicit `id` column in filters). */
 export const UUID_RE =
@@ -275,10 +440,29 @@ export const UUID_RE =
  * BEFORE it reaches Postgres. Without this, an invalid literal (e.g.
  * `id=eq.not-a-uuid` or an empty `id=eq.`) makes Postgres throw a
  * 22P02 error that surfaced as a 500; it is a client error (400).
- * `like` values are patterns, so only the non-pattern ops are checked
- * strictly for uuid/integer/real/boolean/timestamp.
+ * `like`/`ilike` values are patterns, so only the non-pattern ops are
+ * checked strictly for uuid/integer/real/boolean/timestamp. `in`
+ * validates every element; `is` only accepts its four keywords.
  */
 export function validateFilterValue(col: ColumnDef, op: string, value: string): void {
+  // `in.(a,b,c)`: every element must be valid for the column type.
+  // Both `in.a,b` and the PostgREST form `in.(a,b)` are accepted.
+  if (op === "in") {
+    const parts = splitInValues(value);
+    if (parts.length === 0 || parts.length > 100)
+      throw badRequest(`invalid filter value for ${col.name}: in needs 1..100 values`);
+    for (const p of parts) validateFilterValue(col, "eq", p);
+    return;
+  }
+  if (op === "is") {
+    if (!["null", "not_null", "true", "false"].includes(value))
+      throw badRequest(
+        `invalid filter value for ${col.name}: is only accepts null, not_null, true, false`,
+      );
+    if ((value === "true" || value === "false") && col.type !== "boolean")
+      throw badRequest(`invalid filter value for ${col.name}: is.true/is.false needs a boolean column`);
+    return;
+  }
   // An empty value is a valid filter for text columns (match empty
   // string) but never valid for the typed columns below — each case
   // rejects it.

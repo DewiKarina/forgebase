@@ -108,8 +108,16 @@ async function cleanup(ctx, sockets) {
 }
 
 // 90 — Postgres Changes: subscribe (no token) + insert -> change event.
+// Default-deny 015: subscribe anon ke tabel butuh policy anon-select
+// ALLOW (tanpa policy, subscribe ditolak) — dibuat di setup grup ini.
 async function groupChanges() {
   const ctx = await setup();
+  const { status: polStatus } = await api(`/api/v1/${ctx.ref}/tables/todos/policies`, {
+    method: "POST",
+    token: ctx.consoleToken,
+    body: { role: "anon", operation: "select", allowed: true },
+  });
+  check("setup anon-select allow policy", polStatus === 201, `HTTP ${polStatus}`);
   const wsA = await connectWs();
   const msgsA = collect(wsA);
   try {
@@ -220,7 +228,9 @@ async function groupPresence() {
 }
 
 // 93 — Authorization: private channel rejects anon / accepts api key;
-// RLS deny-anon policy blocks the table subscription, removal restores it.
+// RLS deny-anon policy blocks the table subscription. Default-deny 015:
+// menghapus policy DENY TIDAK memulihkan subscribe (tanpa policy =
+// tolak) — yang memulihkan adalah policy ALLOW.
 async function groupAuth() {
   const ctx = await setup();
   const wsC = await connectWs();
@@ -254,9 +264,25 @@ async function groupAuth() {
     const { data: policies } = await api(`/api/v1/${ctx.ref}/tables/todos/policies`, { token: ctx.consoleToken });
     const policyId = policies.find((p) => p.role === "anon" && p.operation === "select")?.id;
     await api(`/api/v1/${ctx.ref}/tables/todos/policies/${policyId}`, { method: "DELETE", token: ctx.consoleToken });
+    msgsD.length = 0;
     wsD.send(JSON.stringify({ type: "subscribe", project: ctx.ref, table: "todos" }));
     check(
-      "subscribe works after policy removed",
+      "subscribe still blocked after deny removed (default-deny, no policy)",
+      await waitFor(
+        () => msgsD.some((m) => m.type === "error" && m.status === 403),
+        3000,
+      ),
+    );
+    const { status: allowStatus } = await api(`/api/v1/${ctx.ref}/tables/todos/policies`, {
+      method: "POST",
+      token: ctx.consoleToken,
+      body: { role: "anon", operation: "select", allowed: true },
+    });
+    check("allow policy created", allowStatus === 201, `HTTP ${allowStatus}`);
+    msgsD.length = 0;
+    wsD.send(JSON.stringify({ type: "subscribe", project: ctx.ref, table: "todos" }));
+    check(
+      "subscribe works after allow policy created",
       await waitFor(() => msgsD.some((m) => m.type === "subscribed"), 3000),
     );
   } finally {

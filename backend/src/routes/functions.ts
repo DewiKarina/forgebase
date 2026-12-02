@@ -8,7 +8,7 @@ import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getPro
 import type { ProjectRole } from "../auth";
 import { ApiError, badRequest, notFound, isValidIdent } from "../util";
 import { config } from "../env";
-import { getProjectSecrets } from "./secrets";
+import { getProjectSecrets, getFunctionSecrets, parseFunctionSecretKeys } from "./secrets";
 import { assertPublicUrl, BlockedFetchError } from "../ssrf";
 
 const FN_TIMEOUT_MS = config.edgeFunctionTimeoutMs;
@@ -247,10 +247,12 @@ function scrubSecrets(message: string, secrets: Record<string, string>): string 
  *    hostname must resolve to public IPs only, and every redirect hop
  *    is re-checked — a redirect to a private IP is blocked. A blocked
  *    fetch throws "fetch blocked: <reason>" (answered as HTTP 400).
- * No other `require`, no other network. ctx.secrets holds the project's
- * server secrets (read server-side from forge.project_secrets) so edge
- * functions can use per-site credentials without the values ever
- * travelling over HTTP. `ctx.trigger` is 'manual', 'cron' or 'hook'.
+ * No other `require`, no other network. ctx.secrets holds ONLY the
+ * secrets assigned to THIS function (migration 018, `secret_keys` —
+ * Fase 2 item 16); a function with no assigned keys gets an empty
+ * object, never another function's secrets. The values are read
+ * server-side from forge.project_secrets so edge functions can use
+ * per-site credentials without the values ever travelling over HTTP. `ctx.trigger` is 'manual', 'cron' or 'hook'.
  * `ctx.method` / `ctx.query` / `ctx.headers` describe the HTTP request
  * that invoked the function (method defaults to 'POST' for cron and
  * hook invocations, which have no HTTP request; headers never carry
@@ -273,12 +275,19 @@ async function runFunction(
   input: unknown,
   trigger: FunctionTrigger = "manual",
   reqCtx?: FunctionRequestContext,
+  slug?: string,
 ): Promise<{ result: unknown; logs: CapturedLog[]; invocationId: string }> {
   const baseUrl = `http://127.0.0.1:${config.port}`;
   const allowedPrefix = `${baseUrl}/api/v1/${ref}/`;
   const abort = new AbortController();
   const invocationId = crypto.randomUUID();
-  const secrets = await getProjectSecrets(ref);
+  // Fase 2 item 16: per-function secrets — only the keys assigned to
+  // this function (empty when none assigned). The slug-less fallback
+  // (all project secrets) only exists for direct internal callers
+  // that pass no slug; every invoke path passes one.
+  const secrets = slug
+    ? await getFunctionSecrets(ref, slug)
+    : await getProjectSecrets(ref);
 
   const signalFor = (init?: RequestInit): AbortSignal | undefined => {
     if (!init?.signal) return abort.signal;
@@ -491,6 +500,7 @@ async function invokeAndRecord(
       input,
       trigger,
       reqCtx,
+      slug,
     );
     await recordInvocation(ref, slug, invocationId, trigger, logs, "success", null, startedAt);
     return result;
@@ -766,13 +776,16 @@ function parsePagination(req: { query?: unknown }): {
 }
 
 export function registerFunctionRoutes(app: FastifyInstance): void {
-  // POST /functions/v1/:ref (console) {slug, code, auth_role?, methods?} — deploy (upsert).
+  // POST /functions/v1/:ref (console) {slug, code, auth_role?, methods?, secret_keys?} — deploy (upsert).
   // Every deploy appends a version row (5.7); the version number is
   // returned so the dashboard can show the history.
   // auth_role (default 'anon') is the minimum caller role that may
   // invoke the function; methods (default ['POST']) are the HTTP
-  // methods the function answers. Both are stored per function
-  // (migration 014) and enforced in the invoke route below.
+  // methods the function answers. secret_keys (default []) lists the
+  // project secret keys this function may see in ctx.secrets
+  // (Fase 2 item 16, migration 018) — any other project secret stays
+  // invisible to it. All three are stored per function (migrations
+  // 014/018) and enforced in the invoke route below.
   app.post("/functions/v1/:ref", async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const { user } = await requireConsoleProject(req, ref);
@@ -784,17 +797,19 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     const code = body.code as string;
     const authRole = parseFunctionAuthRole(body.auth_role) ?? "anon";
     const methods = parseFunctionMethods(body.methods) ?? ["POST"];
+    const secretKeys = (await parseFunctionSecretKeys(ref, body.secret_keys)) ?? [];
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
       const { rows } = await client.query(
-        `INSERT INTO forge.functions (project_ref, slug, code, auth_role, methods)
-         VALUES ($1,$2,$3,$4,$5)
+        `INSERT INTO forge.functions (project_ref, slug, code, auth_role, methods, secret_keys)
+         VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (project_ref, slug) DO UPDATE
            SET code = EXCLUDED.code, auth_role = EXCLUDED.auth_role,
-               methods = EXCLUDED.methods, updated_at = now()
-         RETURNING slug, auth_role, methods, updated_at`,
-        [ref, slug, code, authRole, methods],
+               methods = EXCLUDED.methods, secret_keys = EXCLUDED.secret_keys,
+               updated_at = now()
+         RETURNING slug, auth_role, methods, secret_keys, updated_at`,
+        [ref, slug, code, authRole, methods, secretKeys],
       );
       const ver = await client.query(
         "SELECT COALESCE(MAX(version), 0) AS max_v FROM forge.function_versions WHERE project_ref = $1 AND slug = $2",
@@ -821,7 +836,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
-      `SELECT f.slug, f.auth_role, f.methods, f.updated_at,
+      `SELECT f.slug, f.auth_role, f.methods, f.secret_keys, f.updated_at,
               (SELECT MAX(version) FROM forge.function_versions v
                 WHERE v.project_ref = f.project_ref AND v.slug = f.slug) AS version,
               (SELECT cron FROM forge.function_schedules s
@@ -832,18 +847,20 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return rows;
   });
 
-  // POST /functions/v1/:ref/:slug/config (console) {auth_role?, methods?} —
+  // POST /functions/v1/:ref/:slug/config (console) {auth_role?, methods?, secret_keys?} —
   // change a function's invoke config without redeploying its code.
-  // At least one of auth_role / methods must be supplied. The code and
-  // version history are untouched.
+  // At least one of auth_role / methods / secret_keys must be supplied.
+  // The code and version history are untouched. secret_keys replaces
+  // the whole list (empty array = the function sees no secrets).
   app.post("/functions/v1/:ref/:slug/config", async (req, reply) => {
     const { ref, slug } = req.params as { ref: string; slug: string };
     await requireConsoleProject(req, ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const authRole = parseFunctionAuthRole(body.auth_role);
     const methods = parseFunctionMethods(body.methods);
-    if (authRole === undefined && methods === undefined) {
-      throw badRequest("nothing to update: supply auth_role and/or methods");
+    const secretKeys = await parseFunctionSecretKeys(ref, body.secret_keys);
+    if (authRole === undefined && methods === undefined && secretKeys === undefined) {
+      throw badRequest("nothing to update: supply auth_role, methods and/or secret_keys");
     }
     const sets: string[] = ["updated_at = now()"];
     const args: unknown[] = [ref, slug];
@@ -855,10 +872,14 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       args.push(methods);
       sets.push(`methods = $${args.length}`);
     }
+    if (secretKeys !== undefined) {
+      args.push(secretKeys);
+      sets.push(`secret_keys = $${args.length}`);
+    }
     const { rows } = await pool.query(
       `UPDATE forge.functions SET ${sets.join(", ")}
         WHERE project_ref = $1 AND slug = $2
-       RETURNING slug, auth_role, methods, updated_at`,
+       RETURNING slug, auth_role, methods, secret_keys, updated_at`,
       args,
     );
     if (rows.length === 0) throw notFound(`function not found: ${slug}`);

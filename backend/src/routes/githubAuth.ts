@@ -81,7 +81,7 @@ export function registerGithubAuthRoutes(app: FastifyInstance): void {
       if (!chosen?.email) throw new ApiError(401, "GitHub account has no verified email");
       const email = chosen.email.toLowerCase();
 
-      let found = await pool.query("SELECT id, email FROM forge.console_users WHERE email = $1", [email]);
+      let found = await pool.query("SELECT id, email, banned FROM forge.console_users WHERE email = $1", [email]);
       if (found.rows.length === 0) {
         const unusable = await hashPassword(crypto.randomBytes(32).toString("hex"));
         found = await pool.query(
@@ -90,6 +90,9 @@ export function registerGithubAuthRoutes(app: FastifyInstance): void {
         );
       }
       const row = found.rows[0];
+      // Fase 2 item 14: a banned/disabled console account cannot sign in
+      // again via OAuth (its refresh tokens are already revoked).
+      if (row.banned) throw new ApiError(401, "account is disabled");
       const token = signConsoleToken({
         id: row.id,
         email: row.email,

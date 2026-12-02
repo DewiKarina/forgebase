@@ -619,11 +619,19 @@ say "81. Column privileges (1.17): anon read strips the column, authenticated wr
 POLICY_ANON_SELECT=$(curl -s $BASE/api/v1/$REF/tables/todos/policies -H "Authorization: Bearer $CONSOLE_TOKEN" | jq -r '.[] | select(.role=="anon" and .operation=="select") | .id')
 echo "removing step-37 anon select deny policy: $POLICY_ANON_SELECT" | tee -a "$LOG"
 curl -s -w '\nHTTP %{http_code}\n' -X DELETE $BASE/api/v1/$REF/tables/todos/policies/$POLICY_ANON_SELECT -H "Authorization: Bearer $CONSOLE_TOKEN" | tee -a "$LOG"; echo | tee -a "$LOG"
+# Default-deny 015: tanpa policy, anon select 403 — jadi ganti deny tadi
+# dengan ALLOW supaya anon read di langkah ini bisa jalan.
+run "curl -s -X POST $BASE/api/v1/$REF/tables/todos/policies -H \"Authorization: Bearer $CONSOLE_TOKEN\" -H 'Content-Type: application/json' -d '{\"role\":\"anon\",\"operation\":\"select\",\"allowed\":true}'"
 run "curl -s -w '\nHTTP %{http_code}\n' -X POST $BASE/api/v1/$REF/tables/todos/column-privileges -H \"Authorization: Bearer $CONSOLE_TOKEN\" -H 'Content-Type: application/json' -d '{\"column\":\"title\",\"role\":\"anon\",\"can_read\":false,\"can_write\":true}'"
 ANON_READ=$(curl -s "$BASE/api/v1/$REF/tables/todos?limit=1" -H "apikey: $ANONKEY")
 echo "anon read with title denied: $ANON_READ" | tee -a "$LOG"; echo | tee -a "$LOG"
 if [ "$(echo "$ANON_READ" | jq -r '.data[0] | has("title")')" != "false" ]; then echo "COLUMN PRIVILEGE FAILED — anon still sees title" | tee -a "$LOG"; exit 1; fi
 run "curl -s -w '\nHTTP %{http_code}\n' -X POST $BASE/api/v1/$REF/tables/todos/column-privileges -H \"Authorization: Bearer $CONSOLE_TOKEN\" -H 'Content-Type: application/json' -d '{\"column\":\"title\",\"role\":\"authenticated\",\"can_read\":true,\"can_write\":false}'"
+# Row gate harus lolos dulu supaya yang menolak write adalah cek kolom
+# (bukan default-deny 015): beri policy ALLOW insert untuk authenticated.
+# Tanpa ini langkah ini tidak pernah bisa mencapai 400 cek kolom — baik
+# di Fase 1 maupun Fase 2 (checkPolicy 403 saat tidak ada policy).
+run "curl -s -X POST $BASE/api/v1/$REF/tables/todos/policies -H \"Authorization: Bearer $CONSOLE_TOKEN\" -H 'Content-Type: application/json' -d '{\"role\":\"authenticated\",\"operation\":\"insert\",\"allowed\":true}'"
 COL_USER=$(curl -s -X POST $BASE/auth/$REF/signup -H 'Content-Type: application/json' -d '{"email":"colpriv@example.com","password":"ColPass123"}')
 COL_TOKEN=$(echo "$COL_USER" | jq -r .token)
 WRITE_DENIED=$(curl -s -w '\nHTTP %{http_code}\n' -X POST $BASE/api/v1/$REF/tables/todos -H "Authorization: Bearer $COL_TOKEN" -H 'Content-Type: application/json' -d '{"title":"blocked write","done":false}')
@@ -637,6 +645,14 @@ ANON_RESTORED=$(curl -s "$BASE/api/v1/$REF/tables/todos?limit=1" -H "apikey: $AN
 echo "anon read after removal: $ANON_RESTORED" | tee -a "$LOG"; echo | tee -a "$LOG"
 if [ "$(echo "$ANON_RESTORED" | jq -r '.data[0] | has("title")')" != "true" ]; then echo "COLUMN PRIVILEGE RESTORE FAILED — anon still missing title" | tee -a "$LOG"; exit 1; fi
 run "curl -s -X POST $BASE/api/v1/$REF/tables/todos -H \"Authorization: Bearer $COL_TOKEN\" -H 'Content-Type: application/json' -d '{\"title\":\"allowed again\",\"done\":false}' | jq '{title}'"
+# Bersihkan policy ALLOW insert sementara (kembalikan state pra-langkah).
+POLICY_AUTH_INSERT=$(curl -s $BASE/api/v1/$REF/tables/todos/policies -H "Authorization: Bearer $CONSOLE_TOKEN" | jq -r '.[] | select(.role=="authenticated" and .operation=="insert") | .id')
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' -X DELETE $BASE/api/v1/$REF/tables/todos/policies/$POLICY_AUTH_INSERT -H "Authorization: Bearer $CONSOLE_TOKEN" | tee -a "$LOG"
+# Kembalikan state pra-langkah: hapus ALLOW anon select, buat ulang deny
+# dari langkah 37.
+POLICY_ANON_ALLOW=$(curl -s $BASE/api/v1/$REF/tables/todos/policies -H "Authorization: Bearer $CONSOLE_TOKEN" | jq -r '.[] | select(.role=="anon" and .operation=="select") | .id')
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' -X DELETE $BASE/api/v1/$REF/tables/todos/policies/$POLICY_ANON_ALLOW -H "Authorization: Bearer $CONSOLE_TOKEN" | tee -a "$LOG"
+run "curl -s -X POST $BASE/api/v1/$REF/tables/todos/policies -H \"Authorization: Bearer $CONSOLE_TOKEN\" -H 'Content-Type: application/json' -d '{\"role\":\"anon\",\"operation\":\"select\",\"allowed\":false}'"
 
 say "90. Realtime Postgres Changes (4.1): subscribe + INSERT change event over WebSocket"
 RT90=$(RT_GROUP=changes NODE_PATH=$PWD/node_modules node test-realtime.js 2>&1)

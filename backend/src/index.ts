@@ -6,6 +6,9 @@ import * as fs from "fs";
 import * as path from "path";
 import { loadEnv, config } from "./env";
 import { pool, closeDb } from "./db";
+import { runMigrations } from "./migrate";
+import type { FastifyRequest } from "fastify";
+import { enforceProjectRateLimit, extractProjectRef, isOriginAllowed } from "./rateLimit";
 import { ApiError } from "./util";
 import { attachRealtime } from "./realtime";
 import { registerConsoleRoutes, registerProjectRoutes } from "./routes/console";
@@ -44,12 +47,36 @@ async function main(): Promise<void> {
   // uploads keep their own 50 MiB limit below.
   const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 10 * 1024 * 1024 });
 
-  app.register(cors, { origin: true });
+  // Fase 2 item 11 — CORS per proyek (bukan allow-all lagi). @fastify/cors
+  // hanya memberi fungsi origin dengan header Origin saja (tanpa URL),
+  // jadi dipakai bentuk `delegator` yang menerima req lengkap: tiap
+  // request dicek ke isOriginAllowed() (origin konsol sendiri, atau
+  // origin terdaftar di `allowed_origins` proyek yang dituju — lihat
+  // src/rateLimit.ts). Origin yang ditolak mendapat origin: false:
+  // tidak ada header Access-Control-Allow-Origin, jadi browser
+  // memblokir responsnya; preflight yang ditolak berakhir 404 tanpa
+  // header CORS. Tanpa header Origin (curl / non-browser) selalu lolos.
+  app.register(cors, {
+    delegator: async (req: FastifyRequest) => ({
+      origin: await isOriginAllowed(
+        req.headers.origin as string | undefined,
+        extractProjectRef(req.url),
+        req.headers.host as string | undefined,
+      ),
+    }),
+  });
   app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
 
-  // Rate limiting: RATE_LIMIT_GLOBAL req/min per IP everywhere,
-  // RATE_LIMIT_AUTH req/min on the auth routes (route-level config in
-  // console.ts / projectAuth.ts / googleAuth.ts). 0 disables a bucket.
+  // Rate limiting — dua lapis (Fase 2 item 11):
+  //  1. Ember per proyek (src/rateLimit.ts, preHandler di bawah):
+  //     RATE_LIMIT_PROJECT_PER_MINUTE req/menit per proyek (atau
+  //     pengaturan proyek `rate_limit_per_minute`), hanya untuk
+  //     data-plane. Inilah pembatas utama — proyek A yang boros tidak
+  //     mematikan proyek B.
+  //  2. Ember global @fastify/rate-limit ini: HANYA pengaman darurat
+  //     (RATE_LIMIT_GLOBAL req/menit per IP, default 5000). Auth routes
+  //     tetap punya ember sendiri (RATE_LIMIT_AUTH, route-level config
+  //     di console.ts / projectAuth.ts / googleAuth.ts). 0 disables.
   await app.register(rateLimit, {
     global: true,
     max: config.rateLimitGlobal || 1000000,
@@ -123,6 +150,8 @@ async function main(): Promise<void> {
   // registered before any route, so they apply to every route.
   registerHttpsEnforcement(app);
   app.addHook("preHandler", enforceProjectGuards);
+  // Fase 2 item 11: ember rate limit per proyek (data-plane saja).
+  app.addHook("preHandler", enforceProjectRateLimit);
   // 8.7: storage-settings enforcement (max upload size, default bucket
   // visibility) — same "hook before routes" pattern as the guards above.
   app.addHook("preHandler", enforceStorageSettings);
@@ -189,6 +218,11 @@ async function main(): Promise<void> {
   }
 
   // DB sanity check before listening.
+  // Fase 2 item 13: migrasi otomatis saat start (berversi + checksum,
+  // lihat src/migrate.ts). Gagal di sini = server gagal start dengan
+  // pesan yang jelas (mis. checksum migrasi yang sudah teraplikasi
+  // berubah), bukan jalan dengan DB setengah jalan.
+  await runMigrations();
   await pool.query("SELECT 1");
 
   await app.listen({ port: config.port, host: config.host });

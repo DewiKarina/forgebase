@@ -166,8 +166,24 @@ curl -X POST "$BASE/storage/v1/$REF/buckets/files/upload?overwrite=true" \
 ```
 
 The S3-compatibility `PUT /s3/v1/:ref/:bucket/*` endpoint always
-overwrites, like real S3. Resumable-upload completion also always
-overwrites its target path.
+overwrites, like real S3. Resumable-upload completion overwrites its
+target path by default; pass `{"overwrite": false}` to
+`POST .../resumable/init` to store the assembled file under a free name
+(`hello.txt` → `hello-2.txt`) instead, like the multipart upload.
+
+### Upload size limits
+
+Every upload path enforces the bucket's effective size limit and
+rejects oversized uploads with 413 (`upload of <n> bytes exceeds the
+max upload size of <limit> bytes for this bucket`; S3 PutObject
+answers 413 `EntityTooLarge` XML) before anything is stored. The
+limit resolves bucket `max_upload_bytes` → project setting
+`max_upload_bytes` → 50 MiB default. `null` means "inherit / default"
+— never unlimited; only an explicit `0` is unlimited. Set a
+per-bucket limit when creating the bucket
+(`{"max_upload_bytes": 1048576}`) or later with
+`PATCH /storage/v1/:ref/buckets/:bucket`
+(`{"max_upload_bytes": null}` reverts to inherit).
 
 ## Backup
 

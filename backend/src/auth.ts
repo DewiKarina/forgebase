@@ -201,6 +201,14 @@ export async function requireConsoleProject(
   write?: boolean,
 ): Promise<{ user: ConsoleUser; access: ConsoleProjectAccess }> {
   const user = requireConsoleUser(req);
+  // Fase 2 item 14: a banned/disabled console account must stop working
+  // on project routes too (its refresh tokens are already revoked by the
+  // ban trigger; the 15-minute access JWT is closed here).
+  const { rows: banRows } = await pool.query(
+    "SELECT banned FROM forge.console_users WHERE id = $1",
+    [user.id],
+  );
+  if (banRows.length > 0 && banRows[0].banned) throw unauthorized("account is disabled");
   const access = await getConsoleProjectAccess(user.id, ref);
   if (access === null) throw notFound("project not found");
   if (access === "org-viewer" && (write ?? !isReadMethod(req))) throw viewerWriteForbidden();
@@ -332,20 +340,148 @@ export async function issueUserSession(
   return { token, sessionId };
 }
 
-/** Reject when the session behind a JWT is revoked, expired or missing.
- * Every token issued by this version carries a `sid`; a token without
- * one (issued before sessions existed) is rejected as well. */
+/** Reject when the session behind a JWT is revoked, expired or missing,
+ * or when the user behind it has been banned (Fase 2 item 7: a ban kills
+ * every live session immediately — the token may still be cryptographically
+ * valid, but it must stop working). Every token issued by this version
+ * carries a `sid`; a token without one (issued before sessions existed)
+ * is rejected as well. */
 export async function assertSessionLive(projectRef: string, sessionId: string): Promise<void> {
   if (!sessionId) throw unauthorized("invalid token: no session");
   const { rows } = await pool.query(
-    `SELECT revoked_at, expires_at FROM forge.user_sessions
-      WHERE id = $1 AND project_ref = $2`,
+    `SELECT s.revoked_at, s.expires_at, u.banned FROM forge.user_sessions s
+       JOIN forge.users u ON u.id = s.user_id
+      WHERE s.id = $1 AND s.project_ref = $2`,
     [sessionId, projectRef],
   );
   if (rows.length === 0) throw unauthorized("invalid token: session not found");
   if (rows[0].revoked_at) throw unauthorized("invalid token: session revoked");
   if (new Date(rows[0].expires_at).getTime() < Date.now())
     throw unauthorized("invalid token: session expired");
+  if (rows[0].banned) throw unauthorized("invalid token: user is banned");
+}
+
+/** Revoke every live session AND every refresh token of one end user
+ * (Fase 2 item 7: called when the user is banned, so no old token —
+ * access or refresh — can be used afterwards). */
+export async function revokeAllUserSessionsAndRefreshTokens(
+  projectRef: string,
+  userId: string,
+): Promise<void> {
+  await pool.query(
+    `UPDATE forge.user_sessions SET revoked_at = now()
+      WHERE project_ref = $1 AND user_id = $2 AND revoked_at IS NULL`,
+    [projectRef, userId],
+  );
+  await pool.query(
+    `UPDATE forge.user_refresh_tokens SET revoked_at = now()
+      WHERE project_ref = $1 AND user_id = $2 AND revoked_at IS NULL`,
+    [projectRef, userId],
+  );
+}
+
+// ---------------------------------------------------------------------------
+// End-user refresh tokens (Fase 2 item 16)
+// ---------------------------------------------------------------------------
+
+/** Refresh-token lifetime: 30 days (access JWT / session: 7 days). */
+export const USER_REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function hashToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Issue an end-user refresh token bound to one session. Only the
+ * SHA-256 hash is stored; the raw token is returned once and must be
+ * kept by the client (like the console refresh tokens above).
+ */
+export async function issueUserRefreshToken(
+  project: ProjectIdentity,
+  userId: string,
+  sessionId: string,
+  req: FastifyRequest,
+): Promise<string> {
+  const token = crypto.randomBytes(48).toString("hex");
+  const expiresAt = new Date(Date.now() + USER_REFRESH_TOKEN_TTL_MS);
+  await pool.query(
+    `INSERT INTO forge.user_refresh_tokens
+       (project_ref, user_id, session_id, token_hash, expires_at, user_agent, ip)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [
+      project.ref,
+      userId,
+      sessionId,
+      hashToken(token),
+      expiresAt,
+      req.headers["user-agent"] || null,
+      req.ip || null,
+    ],
+  );
+  return token;
+}
+
+/**
+ * Exchange a valid end-user refresh token for a fresh session/JWT +
+ * a fresh refresh token. The old refresh token is deleted (rotation)
+ * and the session it was bound to is revoked, so each refresh token
+ * is single-use and a stolen old token cannot mint new sessions.
+ * A revoked, expired, unknown or banned-user token is rejected 401.
+ */
+export async function rotateUserRefreshToken(
+  project: ProjectIdentity,
+  refreshToken: string,
+  req: FastifyRequest,
+): Promise<{ user: EndUserIdentity; token: string; refreshToken: string }> {
+  const { rows } = await pool.query(
+    `SELECT rt.id, rt.user_id, rt.session_id, rt.expires_at, rt.revoked_at,
+            u.email, u.banned
+       FROM forge.user_refresh_tokens rt
+       JOIN forge.users u ON u.id = rt.user_id
+      WHERE rt.token_hash = $1 AND rt.project_ref = $2`,
+    [hashToken(refreshToken), project.ref],
+  );
+  if (rows.length === 0) throw unauthorized("invalid refresh token");
+  const row = rows[0];
+  if (row.revoked_at) throw unauthorized("refresh token revoked");
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    await pool.query("DELETE FROM forge.user_refresh_tokens WHERE id = $1", [row.id]);
+    throw unauthorized("refresh token expired");
+  }
+  if (row.banned) throw unauthorized("user is banned");
+  // Rotate: delete the old refresh token and revoke its session.
+  await pool.query("DELETE FROM forge.user_refresh_tokens WHERE id = $1", [row.id]);
+  if (row.session_id) {
+    await pool.query(
+      "UPDATE forge.user_sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+      [row.session_id],
+    );
+  }
+  const userId = String(row.user_id);
+  const email = String(row.email);
+  const { token, sessionId } = await issueUserSession(project, userId, email, req);
+  const newRefreshToken = await issueUserRefreshToken(project, userId, sessionId, req);
+  return {
+    user: { projectRef: project.ref, userId, email },
+    token,
+    refreshToken: newRefreshToken,
+  };
+}
+
+/** Revoke one end-user refresh token (presented as proof of
+ * possession). Returns false when the token is unknown. The access
+ * session itself is left alone — only future refreshes are blocked;
+ * use the ban path (revokeAll...) to kill sessions too. */
+export async function revokeUserRefreshToken(
+  project: ProjectIdentity,
+  refreshToken: string,
+): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    `UPDATE forge.user_refresh_tokens SET revoked_at = now()
+      WHERE token_hash = $1 AND project_ref = $2 AND revoked_at IS NULL`,
+    [hashToken(refreshToken), project.ref],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 export function signUserToken(

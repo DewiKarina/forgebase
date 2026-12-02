@@ -2,11 +2,19 @@ import * as crypto from "crypto";
 import * as jwt from "jsonwebtoken";
 import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "http";
-import { startListener } from "./db";
+import { startListener, pool } from "./db";
 import { config } from "./env";
 import { getProjectByRef, getProjectByApiKey, getConsoleProjectAccess, type ProjectRole } from "./auth";
 import { checkPolicy } from "./routes/policies";
-import { ApiError } from "./util";
+import {
+  ApiError,
+  badRequest,
+  parseFilter,
+  validateFilterValue,
+  splitInValues,
+  qi,
+  type ColumnDef,
+} from "./util";
 
 /**
  * Realtime: Postgres Changes + Broadcast + Presence, over one WebSocket.
@@ -14,12 +22,31 @@ import { ApiError } from "./util";
  * Protocol (all messages are JSON):
  *
  * Postgres Changes (the original feature, unchanged):
- *   -> {"type":"subscribe","project","table","token?"} — token is optional;
- *      without one the socket is role "anon". A deny RLS policy for that
- *      role+table blocks the subscription with a 403-style error.
- *   <- {"type":"subscribed","project","table"}
- *   <- {"type":"change","event":"INSERT|UPDATE|DELETE","project","table","row","old_row"}
+ *   -> {"type":"subscribe","project","table","token?","filter?"} — token
+ *      is optional; without one the socket is role "anon". A deny RLS
+ *      policy for that role+table blocks the subscription with a
+ *      403-style error. `filter` is server-side row filtering: one
+ *      filter or an array of filters (AND), each either an object
+ *      {"column","op","value"} (op: eq/ne/gt/gte/lt/lte/like/ilike/in/is)
+ *      or a string "column=op.value" (e.g. "status=eq.active",
+ *      "score=in.(1,2,3)"). Only rows matching every filter are sent.
+ *   <- {"type":"subscribed","project","table","filter":[...]}
+ *   <- {"type":"change","event":"INSERT|UPDATE|DELETE","project","table","row","old_row","truncated"}
+ *      `truncated` is true only when the row could not be delivered in
+ *      full (a DELETE whose old row no longer exists): the row then
+ *      carries just its id, and the client refetches nothing — for
+ *      INSERT/UPDATE the server refetches the full row itself, so the
+ *      event still carries complete data.
  *   -> {"type":"unsubscribe","project","table"}
+ *
+ * Deduplication: a REST write emits a change twice — once from the
+ * write path (fallback emit) and once from the Postgres trigger via
+ * LISTEN/NOTIFY. broadcast() collapses both into one delivery using a
+ * canonical hash of the change (project, table, event, row content,
+ * with timestamps normalised) kept for 1.5 s: the client sees each
+ * change exactly once. Two genuinely identical updates to the same row
+ * inside that window are also collapsed — the client already holds
+ * that exact row state, so nothing is lost.
  *
  * Broadcast (low-latency room messages, Supabase-style):
  *   -> {"type":"join","project","channel","token?","client_id?"} — joins a
@@ -50,11 +77,20 @@ import { ApiError } from "./util";
  * like the REST API; a deny policy is what closes them.
  */
 
+interface SubFilter {
+  column: string;
+  op: string;
+  /** For `in`, always an array; for `is`, one of null/not_null/true/false. */
+  value: unknown;
+}
+
 interface Sub {
   ws: WebSocket;
   project: string;
   table: string;
   role: ProjectRole;
+  /** Server-side row filters (AND). Empty = every row. */
+  filters: SubFilter[];
 }
 
 interface ChannelMember {
@@ -79,6 +115,241 @@ export interface ChangeEvent {
   event: string;
   row: Record<string, unknown> | null;
   old_row?: Record<string, unknown> | null;
+  /** True when the payload was truncated by pg_notify's 8 KiB cap and
+   * the row could not be refetched (DELETE: the old row is gone). The
+   * row then carries only its id. */
+  truncated?: boolean;
+}
+
+/**
+ * Canonical form of a value for the dedup hash: Dates and ISO
+ * timestamp strings both become the same ISO string, object keys are
+ * sorted, so the REST write path (pg Date objects) and the LISTEN path
+ * (JSON strings from the trigger) hash to the same key for the same
+ * logical row. Without this, `created_at` alone would defeat dedup
+ * (`Date` -> "....000Z" vs trigger -> "...+00:00").
+ */
+function canonical(value: unknown): unknown {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string") {
+    const d = new Date(value);
+    if (!Number.isNaN(d.getTime()) && /\d{4}-\d{2}-\d{2}T\d{2}:/.test(value)) {
+      return d.toISOString();
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      out[k] = canonical((value as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Recently delivered changes (canonical hash -> delivery time). The
+ * REST write path and the LISTEN trigger deliver the same change
+ * twice; the second copy inside DEDUP_WINDOW_MS is dropped. */
+const recentBroadcasts = new Map<string, number>();
+const DEDUP_WINDOW_MS = 1500;
+
+function dedupKey(change: ChangeEvent): string {
+  // DELETE is keyed on the row id only: the REST write path emits the
+  // full old row while the trigger emits just {id} for a big row, so a
+  // content-based key would never match. One row cannot be deleted
+  // twice, so the id alone is a safe key.
+  if (change.event === "DELETE") {
+    return JSON.stringify({
+      project: change.project,
+      table: change.table,
+      event: change.event,
+      id: change.old_row?.id ?? change.row?.id ?? null,
+    });
+  }
+  // UPDATE is keyed on the new row only: the REST path may not know
+  // the old row (upsert-update), while the trigger always sends it —
+  // a content-based key on old_row would never match. Two different
+  // updates to the same row still differ in the new row, so both are
+  // delivered; only byte-identical updates collapse (accepted: the
+  // client already holds that exact state).
+  if (change.event === "UPDATE") {
+    return JSON.stringify({
+      project: change.project,
+      table: change.table,
+      event: change.event,
+      row: canonical(change.row),
+    });
+  }
+  return JSON.stringify({
+    project: change.project,
+    table: change.table,
+    event: change.event,
+    row: canonical(change.row),
+    old_row: canonical(change.old_row ?? null),
+  });
+}
+
+/** SQL LIKE pattern (%, _ wildcards) -> RegExp. */
+function likeToRegExp(pattern: string, caseInsensitive: boolean): RegExp {
+  let src = "^";
+  for (const ch of pattern) {
+    if (ch === "%") src += ".*";
+    else if (ch === "_") src += ".";
+    else src += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  src += "$";
+  return new RegExp(src, caseInsensitive ? "i" : "");
+}
+
+/** One subscribe-filter comparison against a row value. */
+function matchesOneFilter(rowVal: unknown, f: SubFilter): boolean {
+  const v = rowVal instanceof Date ? rowVal.toISOString() : rowVal;
+  if (f.op === "is") {
+    if (f.value === "null") return v === null || v === undefined;
+    if (f.value === "not_null") return v !== null && v !== undefined;
+    if (f.value === "true") return v === true;
+    if (f.value === "false") return v === false;
+    return false;
+  }
+  if (f.op === "in") {
+    return (f.value as unknown[]).some((el) => valuesEqual(v, el));
+  }
+  if (f.op === "like" || f.op === "ilike") {
+    if (typeof v !== "string" || typeof f.value !== "string") return false;
+    return likeToRegExp(f.value, f.op === "ilike").test(v);
+  }
+  if (v === null || v === undefined || f.value === null || f.value === undefined) {
+    return f.op === "eq" ? v === f.value : f.op === "ne" ? v !== f.value : false;
+  }
+  if (f.op === "eq") return valuesEqual(v, f.value);
+  if (f.op === "ne") return !valuesEqual(v, f.value);
+  const cmp = compareValues(v, f.value);
+  if (cmp === null) return false;
+  if (f.op === "gt") return cmp > 0;
+  if (f.op === "gte") return cmp >= 0;
+  if (f.op === "lt") return cmp < 0;
+  if (f.op === "lte") return cmp <= 0;
+  return false;
+}
+
+/** Loose equality: numbers compare numerically even when the filter
+ * arrived as a string ("5" matches integer 5); otherwise strict. */
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "string" && b.trim() !== "" && !Number.isNaN(Number(b))) {
+    return a === Number(b);
+  }
+  if (typeof b === "number" && typeof a === "string" && a.trim() !== "" && !Number.isNaN(Number(a))) {
+    return Number(a) === b;
+  }
+  if (typeof a === "boolean" && typeof b === "string") {
+    return (b === "true") === a;
+  }
+  if (typeof b === "boolean" && typeof a === "string") {
+    return (a === "true") === b;
+  }
+  return a === b;
+}
+
+/** -1/0/1, or null when the values are not comparable. */
+function compareValues(a: unknown, b: unknown): number | null {
+  const an = typeof a === "number" ? a : typeof a === "string" && a.trim() !== "" && !Number.isNaN(Number(a)) ? Number(a) : null;
+  const bn = typeof b === "number" ? b : typeof b === "string" && b.trim() !== "" && !Number.isNaN(Number(b)) ? Number(b) : null;
+  if (an !== null && bn !== null) return an < bn ? -1 : an > bn ? 1 : 0;
+  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
+  return null;
+}
+
+/** True when the change's row passes every subscribe filter (AND).
+ * INSERT/UPDATE test `row`, DELETE tests `old_row`. */
+function matchesSubFilters(filters: SubFilter[], change: ChangeEvent): boolean {
+  if (filters.length === 0) return true;
+  const row = change.event === "DELETE" ? change.old_row : change.row;
+  if (!row) return false;
+  return filters.every((f) => matchesOneFilter(row[f.column], f));
+}
+
+/** Column defs for one table (registry + implicit id/created_at),
+ * for validating subscribe filters. */
+async function getFilterDefs(ref: string, table: string): Promise<Map<string, ColumnDef>> {
+  const { rows } = await pool.query(
+    "SELECT columns FROM forge.project_tables WHERE project_ref = $1 AND table_name = $2",
+    [ref, table],
+  );
+  if (rows.length === 0) throw new ApiError(404, `table not found: ${table}`);
+  const cols = rows[0].columns as ColumnDef[];
+  const defs = new Map<string, ColumnDef>(cols.map((c) => [c.name, c]));
+  defs.set("id", { name: "id", type: "uuid", nullable: false });
+  defs.set("created_at", { name: "created_at", type: "timestamp", nullable: false });
+  return defs;
+}
+
+/**
+ * Parse the `filter` field of a subscribe message into validated
+ * SubFilters. Accepts one filter or an array of filters (AND), each
+ * either an object {"column","op","value"} or a string
+ * "column=op.value". Columns are checked against the table registry
+ * and values against the column type, exactly like REST filters.
+ */
+async function parseSubscribeFilters(
+  ref: string,
+  table: string,
+  raw: unknown,
+): Promise<SubFilter[]> {
+  if (raw === undefined || raw === null) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  if (items.length === 0) return [];
+  if (items.length > 10) throw badRequest("at most 10 subscribe filters");
+  const defs = await getFilterDefs(ref, table);
+  const out: SubFilter[] = [];
+  for (const item of items) {
+    let column: unknown;
+    let op: unknown;
+    let value: unknown;
+    if (typeof item === "string") {
+      const eq = item.indexOf("=");
+      if (eq === -1) throw badRequest(`invalid subscribe filter: ${item}`);
+      column = item.slice(0, eq);
+      const parsed = parseFilter(item.slice(eq + 1));
+      op = parsed.op;
+      value = parsed.value;
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      column = obj.column;
+      op = obj.op;
+      value = obj.value;
+    } else {
+      throw badRequest("subscribe filter must be an object {column, op, value} or a string \"column=op.value\"");
+    }
+    if (typeof column !== "string" || !defs.has(column))
+      throw badRequest(`unknown filter column: ${String(column)}`);
+    if (typeof op !== "string" || !["eq", "ne", "gt", "gte", "lt", "lte", "like", "ilike", "in", "is"].includes(op))
+      throw badRequest(`invalid filter op: ${String(op)}`);
+    const col = defs.get(column)!;
+    if (op === "in") {
+      const arr = Array.isArray(value)
+        ? value
+        : typeof value === "string"
+          ? splitInValues(value)
+          : null;
+      if (!arr) throw badRequest("in filter value must be an array or a comma-separated string");
+      for (const el of arr) validateFilterValue(col, "eq", String(el));
+      out.push({ column, op, value: arr });
+    } else if (op === "is") {
+      if (typeof value !== "string") throw badRequest("is filter value must be a string");
+      validateFilterValue(col, "is", value);
+      out.push({ column, op, value });
+    } else if (value === null) {
+      if (op !== "eq" && op !== "ne")
+        throw badRequest("null filter value is only valid with eq/ne");
+      out.push({ column, op, value: null });
+    } else {
+      validateFilterValue(col, op, String(value));
+      out.push({ column, op, value });
+    }
+  }
+  return out;
 }
 
 function send(ws: WebSocket, obj: unknown): void {
@@ -136,8 +407,51 @@ async function verifyProjectToken(
   throw new ApiError(401, "invalid token for this project");
 }
 
-/** Broadcast a change to every socket subscribed to that project+table. */
+/** pg_notify's payload cap (see forge.notify_change()): changes whose
+ * JSON exceeds this are truncated to the row id. */
+const NOTIFY_TRUNCATE_BYTES = 7000;
+
+/**
+ * Mirror of forge.notify_change()'s truncation, applied to DELETE
+ * changes: when the old row is too big for pg_notify, keep only its
+ * id and mark truncated. The REST write path and the trigger then emit
+ * the identical event, so dedup collapses them into one deterministic
+ * delivery (instead of a race between a full and a truncated copy).
+ */
+function truncateDeleteForNotify(change: ChangeEvent): ChangeEvent {
+  const wire = JSON.stringify({
+    project: change.project,
+    table: change.table,
+    event: change.event,
+    row: change.row,
+    old_row: change.old_row ?? null,
+  });
+  if (Buffer.byteLength(wire, "utf8") <= NOTIFY_TRUNCATE_BYTES) return change;
+  return {
+    ...change,
+    row: null,
+    old_row: change.old_row?.id !== undefined ? { id: change.old_row.id } : null,
+    truncated: true,
+  };
+}
+
+/** Broadcast a change to every socket subscribed to that project+table.
+ * The same change arrives twice in the normal flow (REST write-path
+ * emit + Postgres trigger via LISTEN); the second copy inside the
+ * dedup window is dropped, so each client sees it exactly once.
+ * Subscriptions with filters only receive matching rows. */
 export function broadcast(change: ChangeEvent): void {
+  if (change.event === "DELETE") change = truncateDeleteForNotify(change);
+  const key = dedupKey(change);
+  const now = Date.now();
+  const seenAt = recentBroadcasts.get(key);
+  if (seenAt !== undefined && now - seenAt < DEDUP_WINDOW_MS) return;
+  recentBroadcasts.set(key, now);
+  if (recentBroadcasts.size > 1000) {
+    for (const [k, t] of recentBroadcasts) {
+      if (now - t >= DEDUP_WINDOW_MS) recentBroadcasts.delete(k);
+    }
+  }
   const msg = JSON.stringify({
     type: "change",
     event: change.event,
@@ -145,9 +459,11 @@ export function broadcast(change: ChangeEvent): void {
     table: change.table,
     row: change.row,
     old_row: change.old_row ?? null,
+    truncated: change.truncated === true,
   });
   for (const s of subs) {
     if (s.project === change.project && s.table === change.table && s.ws.readyState === WebSocket.OPEN) {
+      if (!matchesSubFilters(s.filters, change)) continue;
       s.ws.send(msg);
     }
   }
@@ -158,7 +474,7 @@ export function broadcast(change: ChangeEvent): void {
     type: "broadcast",
     channel: dbChannel,
     event: change.event,
-    payload: { table: change.table, row: change.row, old_row: change.old_row ?? null },
+    payload: { table: change.table, row: change.row, old_row: change.old_row ?? null, truncated: change.truncated === true },
     from: "database",
   });
   for (const m of members) {
@@ -166,6 +482,33 @@ export function broadcast(change: ChangeEvent): void {
       m.ws.send(bc);
     }
   }
+}
+
+/**
+ * Handle a change that arrived via LISTEN/NOTIFY. When the trigger had
+ * to truncate the payload (row > 7 KiB, over pg_notify's 8 KiB cap),
+ * the row is refetched from the database so the client still receives
+ * the full row instead of silently losing data. A DELETE cannot be
+ * refetched — the old row is gone — so its truncated event (id only)
+ * is delivered as-is; the id is all a DELETE subscriber needs.
+ */
+async function handleListenChange(change: ChangeEvent): Promise<void> {
+  if (change.truncated === true && change.event !== "DELETE" && change.row?.id) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT * FROM ${qi(`p_${change.project}`)}.${qi(change.table)} WHERE id = $1`,
+        [change.row.id],
+      );
+      if (rows.length > 0) {
+        change.row = rows[0] as Record<string, unknown>;
+        change.truncated = false;
+      }
+    } catch {
+      // Refetch failed (row already gone): deliver the truncated
+      // event as-is — the client still learns the id and can retry.
+    }
+  }
+  broadcast(change);
 }
 
 /** Full presence state of a channel: {clientId: state} for tracked members. */
@@ -250,8 +593,11 @@ export function attachRealtime(server: Server): void {
             // RLS authorization: a deny policy for this role blocks the
             // subscription, exactly like a denied REST read.
             await checkPolicy(project, table, role, "select");
-            subs.push({ ws, project, table, role });
-            send(ws, { type: "subscribed", project, table });
+            // Server-side row filters (validated against the table
+            // registry; unknown table -> 404, bad filter -> 400).
+            const filters = await parseSubscribeFilters(project, table, data.filter);
+            subs.push({ ws, project, table, role, filters });
+            send(ws, { type: "subscribed", project, table, filter: filters });
             return;
           }
 
@@ -389,10 +735,14 @@ export function attachRealtime(server: Server): void {
   });
 
   // Postgres LISTEN/NOTIFY feed. If it fails, writes still broadcast
-  // directly from the write path (fallback), so events still arrive.
+  // directly from the write path (fallback), so events still arrive —
+  // and broadcast()'s dedup keeps the two paths from double-delivering
+  // when both are live.
   if (!listenStarted) {
     listenStarted = true;
-    startListener((change) => broadcast(change)).catch((err) => {
+    startListener((change) => {
+      void handleListenChange(change);
+    }).catch((err) => {
       // eslint-disable-next-line no-console
       console.error("[realtime] LISTEN failed, using write-path fallback only:", err.message);
     });

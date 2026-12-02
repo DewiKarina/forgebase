@@ -6,6 +6,7 @@ import * as https from "https";
 import * as os from "os";
 import * as path from "path";
 import { pipeline } from "stream/promises";
+import { Transform } from "stream";
 import sharp from "sharp";
 import { pool } from "../db";
 import {
@@ -399,6 +400,149 @@ export function forbidden(msg = "forbidden"): ApiError {
   return new ApiError(403, msg);
 }
 
+// ---- Upload size limits + overwrite (Fase 2 item 12) ----
+// One effective limit per bucket, enforced on EVERY upload path
+// (single multipart upload, resumable init/complete, S3 PutObject).
+// Resolution order — bucket column, then project setting, then default:
+//   bucket.max_upload_bytes (migration 018): 0 = unlimited (explicit),
+//     N > 0 = at most N bytes for this bucket, null = inherit.
+//   project settings max_upload_bytes (migration 011, jsonb on
+//     forge.projects): same 0 = unlimited semantics, null = inherit.
+//   neither set: DEFAULT_MAX_UPLOAD_BYTES (50 MiB — the same ceiling
+//     as the multipart plugin's fileSize cap in src/index.ts).
+// Null therefore means "inherit / default", NEVER "unlimited": a
+// bucket is unbounded only when someone explicitly stores 0.
+// Infinity is the in-code representation of "unlimited".
+
+/** Default ceiling when neither bucket nor project sets a limit. */
+export const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+/** Largest limit a bucket or project may set (10 GiB). */
+export const MAX_UPLOAD_BYTES_CAP = 10 * 1024 * 1024 * 1024;
+
+/**
+ * Resolve the effective limit from a bucket value and a project
+ * value (each: number|null|undefined). Returns bytes, or Infinity
+ * when either level explicitly opts into unlimited (0).
+ */
+export function resolveUploadLimit(
+  bucketMax: number | null | undefined,
+  projectMax: number | null | undefined,
+): number {
+  if (bucketMax === 0 || projectMax === 0) return Number.POSITIVE_INFINITY;
+  if (typeof bucketMax === "number" && bucketMax > 0) return bucketMax;
+  if (typeof projectMax === "number" && projectMax > 0) return projectMax;
+  return DEFAULT_MAX_UPLOAD_BYTES;
+}
+
+/**
+ * Effective upload limit for one bucket (bytes, or Infinity for an
+ * explicitly unlimited bucket/project). Never throws: a missing
+ * bucket row or a pre-018 database falls back to the default.
+ */
+export async function getBucketUploadLimit(
+  ref: string,
+  bucket: string,
+): Promise<number> {
+  try {
+    const { rows } = await pool.query(
+      `SELECT b.max_upload_bytes AS bucket_max,
+              (p.settings ->> 'max_upload_bytes')::bigint AS project_max
+         FROM forge.buckets b
+         LEFT JOIN forge.projects p ON p.ref = b.project_ref
+        WHERE b.project_ref = $1 AND b.name = $2`,
+      [ref, bucket],
+    );
+    if (rows.length === 0) return DEFAULT_MAX_UPLOAD_BYTES;
+    return resolveUploadLimit(
+      rows[0].bucket_max === null ? null : Number(rows[0].bucket_max),
+      rows[0].project_max === null ? null : Number(rows[0].project_max),
+    );
+  } catch {
+    return DEFAULT_MAX_UPLOAD_BYTES;
+  }
+}
+
+/** 400 error for an upload that exceeds the effective bucket limit.
+ * (Fase 1 contract: oversize was 400; Fase 2 keeps 400 — only the
+ * enforcement coverage changed, not the status.) */
+export function uploadSizeError(limit: number, actual: number): ApiError {
+  return new ApiError(
+    400,
+    `upload of ${actual} bytes exceeds the max upload size of ${limit} bytes for this bucket`,
+  );
+}
+
+/**
+ * Validate a max_upload_bytes value from a bucket create / PATCH /
+ * project-settings body: null (inherit/default), 0 (explicitly
+ * unlimited), or an integer 1..MAX_UPLOAD_BYTES_CAP. Throws 400.
+ */
+export function validateMaxUploadBytes(value: unknown): number | null {
+  if (value === null) return null;
+  if (
+    !Number.isInteger(value) ||
+    (value as number) < 0 ||
+    (value as number) > MAX_UPLOAD_BYTES_CAP
+  ) {
+    throw badRequest(
+      `max_upload_bytes must be null (inherit), 0 (unlimited) or an integer between 1 and ${MAX_UPLOAD_BYTES_CAP}`,
+    );
+  }
+  return value as number;
+}
+
+/**
+ * No-clobber name resolution (shared by the single-upload route and
+ * resumable completion): returns `filename` when free, otherwise the
+ * first free `base-2.ext`, `base-3.ext`, ... — driver-agnostic, so it
+ * works on disk and on S3 alike.
+ */
+export async function resolveFreePath(
+  ref: string,
+  bucket: string,
+  filename: string,
+): Promise<string> {
+  let rel = filename;
+  const ext = path.extname(filename);
+  const base = path.basename(filename, ext);
+  let n = 2;
+  while (await storage.exists(ref, bucket, rel)) {
+    rel = `${base}-${n++}${ext}`;
+  }
+  return rel;
+}
+
+/**
+ * Wrap a readable upload stream so it errors (400) as soon as more
+ * than `limit` bytes have been read — the bytes already streamed to
+ * the driver are a partial file the caller must delete (the routes
+ * do), but nothing is ever committed as a complete file above the
+ * limit. With an unlimited limit the source is passed through
+ * untouched. The source is destroyed on oversize so a multipart
+ * upload stops reading from the client.
+ */
+export function cappedStream(
+  source: NodeJS.ReadableStream,
+  limit: number,
+  label: string,
+): NodeJS.ReadableStream {
+  if (!Number.isFinite(limit)) return source;
+  let seen = 0;
+  const cap = new Transform({
+    transform(chunk: Buffer, _enc: string, cb: (err?: Error | null, data?: Buffer) => void) {
+      seen += chunk.length;
+      if (seen > limit) {
+        const err = uploadSizeError(limit, seen);
+        (source as NodeJS.ReadStream).destroy?.();
+        cb(err);
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+  return (source as NodeJS.ReadStream).pipe(cap);
+}
+
 // ---- 3.2 Storage policies (shared with storageExtras.ts) ----
 
 export interface StoragePolicyRow {
@@ -528,7 +672,10 @@ export function registerStorageRoutes(app: FastifyInstance): void {
   // main() before the server listens. See env.ts assertStorageReady().
   assertStorageReady();
 
-  // POST /storage/v1/:ref/buckets (console) {name, public} — create bucket
+  // POST /storage/v1/:ref/buckets (console) {name, public, max_upload_bytes?} — create bucket
+  // max_upload_bytes (Fase 2 item 12): null = inherit the project
+  // setting / 50 MiB default, 0 = explicitly unlimited, N > 0 = at most
+  // N bytes for this bucket on every upload path.
   app.post("/storage/v1/:ref/buckets", async (req, reply) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -536,14 +683,18 @@ export function registerStorageRoutes(app: FastifyInstance): void {
     if (!isValidIdent(body.name)) throw badRequest("invalid bucket name (only [a-z0-9_])");
     const name = body.name as string;
     const isPublic = body.public === true;
+    const maxUploadBytes =
+      body.max_upload_bytes === undefined
+        ? null
+        : validateMaxUploadBytes(body.max_upload_bytes);
     const { rows } = await pool.query(
       "SELECT 1 FROM forge.buckets WHERE project_ref = $1 AND name = $2",
       [ref, name],
     );
     if (rows.length > 0) throw badRequest(`bucket already exists: ${name}`);
     const created = await pool.query(
-      "INSERT INTO forge.buckets (project_ref, name, public) VALUES ($1,$2,$3) RETURNING id, project_ref, name, public, created_at",
-      [ref, name, isPublic],
+      "INSERT INTO forge.buckets (project_ref, name, public, max_upload_bytes) VALUES ($1,$2,$3,$4) RETURNING id, project_ref, name, public, max_upload_bytes, created_at",
+      [ref, name, isPublic, maxUploadBytes],
     );
     // Disk driver only: the S3 driver needs no local directory (the
     // bucket already exists on the S3 side, configured via S3_BUCKET).
@@ -558,15 +709,54 @@ export function registerStorageRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
-      "SELECT id, project_ref, name, public, created_at FROM forge.buckets WHERE project_ref = $1 ORDER BY created_at",
+      "SELECT id, project_ref, name, public, max_upload_bytes, created_at FROM forge.buckets WHERE project_ref = $1 ORDER BY created_at",
       [ref],
     );
     return rows;
   });
 
+  // PATCH /storage/v1/:ref/buckets/:bucket (console)
+  // {public?, max_upload_bytes?} — partial update; max_upload_bytes
+  // null reverts the bucket to inherit (project setting / 50 MiB
+  // default), 0 makes it explicitly unlimited. A lowered limit applies
+  // to uploads started after the change; a resumable upload already
+  // in flight is re-checked against the new limit at completion.
+  app.patch("/storage/v1/:ref/buckets/:bucket", async (req, reply) => {
+    const { ref, bucket } = req.params as { ref: string; bucket: string };
+    await requireConsoleProject(req, ref);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sets: string[] = [];
+    const values: unknown[] = [ref, bucket];
+    if (body.public !== undefined) {
+      if (typeof body.public !== "boolean") throw badRequest("public must be a boolean");
+      values.push(body.public);
+      sets.push(`public = $${values.length}`);
+    }
+    if (body.max_upload_bytes !== undefined) {
+      values.push(validateMaxUploadBytes(body.max_upload_bytes));
+      sets.push(`max_upload_bytes = $${values.length}`);
+    }
+    if (sets.length === 0) throw badRequest("no known fields in request body");
+    const { rows } = await pool.query(
+      `UPDATE forge.buckets SET ${sets.join(", ")} WHERE project_ref = $1 AND name = $2
+       RETURNING id, project_ref, name, public, max_upload_bytes, created_at`,
+      values,
+    );
+    if (rows.length === 0) throw notFound(`bucket not found: ${bucket}`);
+    return reply.send(rows[0]);
+  });
+
   // POST /storage/v1/:ref/buckets/:bucket/upload (api key, multipart field `file`)
   // ?overwrite=true — replace an existing file of the same name instead
   // of the default no-clobber behaviour (hello.txt, hello-2.txt, ...).
+  // Size limit (Fase 2 item 12): the bucket's effective limit
+  // (bucket max_upload_bytes -> project setting -> 50 MiB default;
+  // 0 = explicitly unlimited). Enforced on the file stream itself
+  // (cappedStream below), NOT on the request Content-Length: the
+  // upload is multipart, so Content-Length measures the whole
+  // envelope (headers + boundaries), not the file. An oversized
+  // upload answers 400 and no complete file is stored (a partial
+  // file left behind by the aborted stream is deleted).
   app.post("/storage/v1/:ref/buckets/:bucket/upload", async (req, reply) => {
     const { ref, bucket } = req.params as { ref: string; bucket: string };
     const access = await requireProjectAccess(req, ref);
@@ -582,25 +772,34 @@ export function registerStorageRoutes(app: FastifyInstance): void {
         throw forbidden(`storage policy denies ${access.role} writes to bucket ${bucket}`);
       }
     }
+    const limit = await getBucketUploadLimit(ref, bucket);
     const data = await req.file();
     if (!data) throw badRequest("multipart field 'file' required");
     const filename = safeRelPath(path.basename(data.filename || "file"));
     const query = req.query as Record<string, string | undefined>;
     const overwrite = query.overwrite === "true";
-    let rel = filename;
-    if (!overwrite) {
-      // Avoid clobbering (default): hello.txt, hello-2.txt, ...
-      // Driver-agnostic: the existence check goes through the active
-      // driver, so it works on disk and on S3 alike.
-      const ext = path.extname(filename);
-      const base = path.basename(filename, ext);
-      let n = 2;
-      while (await storage.exists(ref, bucket, rel)) {
-        rel = `${base}-${n++}${ext}`;
-      }
-    }
-    const size = await storage.put(ref, bucket, rel, data.file, data.mimetype || mimeFor(filename));
+    // Overwrite off (default): resolve a free name (hello.txt ->
+    // hello-2.txt). Overwrite on: the same path, the old bytes are
+    // replaced by storage.put + the files upsert below.
+    const rel = overwrite
+      ? filename
+      : await resolveFreePath(ref, bucket, filename);
     const mime = data.mimetype || mimeFor(filename);
+    let size: number;
+    try {
+      size = await storage.put(
+        ref,
+        bucket,
+        rel,
+        cappedStream(data.file, limit, filename),
+        mime,
+      );
+    } catch (err) {
+      // An aborted (oversized) stream can leave a partial file behind
+      // in the driver; it must never look like a completed upload.
+      await storage.remove(ref, bucket, rel).catch(() => undefined);
+      throw err;
+    }
     await pool.query(
       `INSERT INTO forge.files (project_ref, bucket, path, size, mime)
        VALUES ($1,$2,$3,$4,$5)

@@ -753,6 +753,49 @@ async function syncRegistry(ref: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Realtime triggers (Fase 2 item 10c)
+// ---------------------------------------------------------------------------
+
+/**
+ * Create the missing `fb_notify_<table>` triggers for every table in the
+ * project schema, so tables created outside POST /tables (schema apply,
+ * SQL editor, backfills) still emit realtime events. Tables that
+ * already have the trigger are left alone. Returns the created trigger
+ * names. Shared with the schema/apply path below; other writers (SQL
+ * editor) should call it after DDL too.
+ */
+export async function ensureNotifyTriggers(ref: string): Promise<string[]> {
+  const schema = projectSchema(ref);
+  const { rows: tables } = await pool.query(
+    `SELECT c.relname AS table_name
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relkind = 'r' ORDER BY c.relname`,
+    [schema],
+  );
+  const { rows: trigs } = await pool.query(
+    `SELECT DISTINCT c.relname AS table_name
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND t.tgname LIKE 'fb_notify_%'`,
+    [schema],
+  );
+  const have = new Set<string>(trigs.map((r) => r.table_name as string));
+  const created: string[] = [];
+  for (const t of tables) {
+    const table = t.table_name as string;
+    if (have.has(table)) continue;
+    await pool.query(
+      `CREATE TRIGGER ${qi(`fb_notify_${table}`)} ` +
+        `AFTER INSERT OR UPDATE OR DELETE ON ${qi(schema)}.${qi(table)} ` +
+        `FOR EACH ROW EXECUTE FUNCTION forge.notify_change()`,
+    );
+    created.push(`fb_notify_${table}`);
+  }
+  return created;
+}
+
+// ---------------------------------------------------------------------------
 // GraphQL basic (1.4) — schema built from the project's tables.
 // Resolvers run the same read path as the REST API: table registry,
 // row-level policy filter, column-privilege stripping.
@@ -1635,8 +1678,24 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       client.release();
     }
     await syncRegistry(ref);
+    // Tables created by this migration (e.g. CREATE TABLE) need their
+    // realtime trigger too — POST /tables is not the only way tables
+    // come into being. A trigger failure must not report the whole
+    // apply as failed: the migration itself already committed.
+    let triggersCreated: string[] = [];
+    let triggersError: string | null = null;
+    try {
+      triggersCreated = await ensureNotifyTriggers(ref);
+    } catch (err) {
+      triggersError = (err as Error).message || "could not create notify triggers";
+    }
     await logAudit(user.email, "schema.apply", ref, { statements: statements.length });
-    return reply.send({ ok: true, statements: statements.length });
+    return reply.send({
+      ok: true,
+      statements: statements.length,
+      triggers_created: triggersCreated,
+      ...(triggersError ? { triggers_error: triggersError } : {}),
+    });
   });
 
   // ---- Column privileges (1.17) ----

@@ -28,6 +28,25 @@ function fail<T>(message: string, status?: number): FbResult<T> {
   return { data: null, error: { message, status } };
 }
 
+/**
+ * Shape the backend's RPC rows (`{ data: [...] }`, one object per row,
+ * one key per output column) into what `rpc()` returns: `null` for a
+ * `void` function (`{ ok: true }` and no `data`), the single value for
+ * a one-row one-column result, an array of plain values when every row
+ * has exactly one column (scalar SETOF), and the row objects unchanged
+ * otherwise (multi-column SETOF/TABLE).
+ */
+function unwrapRpcRows(body: { data?: unknown[]; ok?: boolean } | null | undefined): unknown {
+  if (!body || body.data === undefined) return null;
+  const rows = Array.isArray(body.data) ? body.data : [];
+  const singleColumn = rows.every(
+    (r) => r !== null && typeof r === "object" && Object.keys(r as Record<string, unknown>).length === 1,
+  );
+  if (!singleColumn) return rows;
+  const values = rows.map((r) => (r as Record<string, unknown>)[Object.keys(r as Record<string, unknown>)[0]]);
+  return rows.length === 1 ? values[0] : values;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -393,6 +412,8 @@ export class RealtimeChannel {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private myClientId: string;
   private trackedState: Record<string, unknown> | null = null;
+  /** Server-side row filter for the table subscription (set via subscribe()). */
+  private tableFilter: unknown = undefined;
   private presenceSnapshot: Record<string, Record<string, unknown>> = {};
   private lastError: { message: string; status?: number } | null = null;
   private lastPongAt: number | null = null;
@@ -471,9 +492,14 @@ export class RealtimeChannel {
    * and — when change handlers are registered — subscribe to the table.
    * The current token (end-user JWT, else console JWT, else API key) is
    * sent with both messages, so the socket is never forced to anon.
+   * `filter` (optional) is server-side row filtering for the table
+   * subscription: one filter or an array (AND), each either an object
+   * `{column, op, value}` or a string `"column=op.value"` (e.g.
+   * `"status=eq.active"`). Only matching rows are sent.
    */
-  subscribe(cb?: (status: RealtimeStatus) => void): this {
+  subscribe(cb?: (status: RealtimeStatus) => void, filter?: unknown): this {
     if (cb) this.statusHandlers.push(cb);
+    if (filter !== undefined) this.tableFilter = filter;
     this.closed = false;
     this.connect();
     return this;
@@ -587,6 +613,7 @@ export class RealtimeChannel {
             project: this.state.ref,
             table: this.name,
             ...(token ? { token } : {}),
+            ...(this.tableFilter !== undefined ? { filter: this.tableFilter } : {}),
           }),
         );
       }
@@ -876,6 +903,38 @@ export class ForgeBaseClient {
 
   from<T = TableRow>(table: string): QueryBuilder<T> {
     return new QueryBuilder<T>(this.state, table);
+  }
+
+  /**
+   * Call a Postgres function registered with the backend (`POST
+   * /api/v1/:ref/rpc/:name`), in the supabase-js style:
+   * `fb.rpc("add_numbers", { a: 2, b: 3 })`.
+   *
+   * Auth follows the client: the signed-in end-user JWT when there is a
+   * session (`authenticated` role), else the console JWT (`service`
+   * role), else the project API key (`service` for the service key,
+   * `anon` for the anon key). Backend errors (403 not allowed for this
+   * role, 404 unknown function, 400 bad/missing argument) come back as
+   * `{ data: null, error: { message, status } }`, never as a throw.
+   *
+   * Return shape: a `void` function returns `data: null`; a scalar
+   * function returns the value itself; a single-column SETOF returns an
+   * array of values; a multi-column SETOF/TABLE returns an array of row
+   * objects (one key per output column, exactly as the backend sends
+   * them — e.g. `[{ chapter_title: "Bab 1", total_words: "1700" }]`).
+   */
+  async rpc<T = unknown>(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<FbResult<T>> {
+    const token = this.state.userToken ? "user" : this.state.consoleToken ? "console" : "apikey";
+    const res = await request<{ data?: unknown[]; ok?: boolean }>(
+      this.state,
+      `/api/v1/${this.state.ref}/rpc/${encodeURIComponent(name)}`,
+      { method: "POST", token, body: JSON.stringify({ args }) },
+    );
+    if (res.error) return fail<T>(res.error.message, res.error.status);
+    return ok(unwrapRpcRows(res.data) as T);
   }
 
   channel(table: string, opts?: RealtimeChannelOptions): RealtimeChannel {

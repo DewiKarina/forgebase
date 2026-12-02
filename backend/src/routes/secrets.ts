@@ -75,3 +75,65 @@ export async function getProjectSecrets(ref: string): Promise<Record<string, str
   for (const r of rows) out[r.key as string] = r.value as string;
   return out;
 }
+
+/**
+ * Fase 2 item 16 — secrets per fungsi. A function receives ONLY the
+ * secret keys listed in its `secret_keys` (migration 018). Default
+ * is the empty list: a function with no assigned keys gets an EMPTY
+ * object — it never sees another function's secrets. Unknown keys
+ * cannot be assigned (deploy/config validates them), so every key
+ * here exists in forge.project_secrets.
+ */
+export async function getFunctionSecrets(
+  ref: string,
+  slug: string,
+): Promise<Record<string, string>> {
+  const fn = await pool.query(
+    "SELECT secret_keys FROM forge.functions WHERE project_ref = $1 AND slug = $2",
+    [ref, slug],
+  );
+  const keys = (fn.rows[0]?.secret_keys as string[] | undefined) ?? [];
+  if (keys.length === 0) return {};
+  const { rows } = await pool.query(
+    "SELECT key, value FROM forge.project_secrets WHERE project_ref = $1 AND key = ANY($2::text[])",
+    [ref, keys],
+  );
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.key as string] = r.value as string;
+  return out;
+}
+
+/**
+ * Validate a `secret_keys` value from a deploy/config body.
+ * `undefined` means "not supplied" (caller keeps the current value /
+ * default). Otherwise it must be an array of valid secret-key names,
+ * de-duplicated, and every key must already exist as a project
+ * secret — assigning an unknown key is a 400, never a silent empty.
+ */
+export async function parseFunctionSecretKeys(
+  ref: string,
+  value: unknown,
+): Promise<string[] | undefined> {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw badRequest("secret_keys must be an array of secret key names");
+  }
+  const keys: string[] = [];
+  for (const k of value) {
+    if (typeof k !== "string" || !isValidIdentLoose(k)) {
+      throw badRequest(`invalid secret key in secret_keys: ${String(k)}`);
+    }
+    if (!keys.includes(k)) keys.push(k);
+  }
+  if (keys.length > 0) {
+    const { rows } = await pool.query(
+      "SELECT key FROM forge.project_secrets WHERE project_ref = $1 AND key = ANY($2::text[])",
+      [ref, keys],
+    );
+    const known = new Set(rows.map((r: { key: string }) => r.key as string));
+    for (const k of keys) {
+      if (!known.has(k)) throw badRequest(`unknown secret key: ${k}`);
+    }
+  }
+  return keys;
+}

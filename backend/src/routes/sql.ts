@@ -3,6 +3,7 @@ import { pool } from "../db";
 import { requireConsoleUser, requireConsoleProject } from "../auth";
 import { badRequest, isValidRef } from "../util";
 import { logAudit } from "./audit";
+import { ensureNotifyTriggers } from "./dbExtras";
 
 const READ_ONLY_RE = /^\s*(SELECT|WITH|EXPLAIN)\b/i;
 const FORGE_SCHEMA_RE = /\bforge\s*\./i;
@@ -87,6 +88,17 @@ export function registerSqlRoutes(app: FastifyInstance): void {
         result = await client.query(sql);
       }
       await client.query("COMMIT");
+      // Fase 2 item 10: tables created/altered via the SQL editor also
+      // need their fb_notify_* realtime triggers — backfill any missing
+      // ones (best-effort; the statement itself already succeeded).
+      let triggersCreated: string[] = [];
+      if (!readOnly && projectRef && /^\s*(CREATE|ALTER|DROP)\s+TABLE\b/i.test(sql)) {
+        try {
+          triggersCreated = await ensureNotifyTriggers(projectRef);
+        } catch {
+          /* trigger backfill must not fail an already-committed statement */
+        }
+      }
       const columns = (result.fields || []).map((f) => f.name);
       const rows = (result.rows || []).slice(0, 1000);
       if (!readOnly) {
@@ -95,7 +107,7 @@ export function registerSqlRoutes(app: FastifyInstance): void {
           rowCount: result.rowCount ?? rows.length,
         });
       }
-      return reply.send({ columns, rows, rowCount: result.rowCount ?? rows.length });
+      return reply.send({ columns, rows, rowCount: result.rowCount ?? rows.length, triggers_created: triggersCreated });
     } catch (err) {
       await client.query("ROLLBACK").catch(() => undefined);
       const msg = (err as Error).message || "query failed";

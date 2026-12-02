@@ -16,7 +16,10 @@
 # backend runs without GOOGLE_* env vars).
 set -u
 cd "$(dirname "$0")"
-BASE=http://localhost:3100
+# Port backend bisa dioverride (TEST_PORT) supaya bisa jalan berdampingan
+# dengan server lain — default 3100 seperti dulu.
+PORT="${TEST_PORT:-3100}"
+BASE=http://localhost:$PORT
 MOCK=http://127.0.0.1:3101
 LOG=/tmp/forgebase-google-oauth.log
 : > "$LOG"
@@ -77,7 +80,7 @@ const server = http.createServer((req, res) => {
   if (req.method === "GET" && u.pathname === "/userinfo") {
     if (req.headers.authorization === "Bearer good-token") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ email: "oauth-userinfo@forgebase.local", email_verified: true }));
+      res.end(JSON.stringify({ sub: "mock-userinfo-sub-1", email: "oauth-userinfo@forgebase.local", email_verified: true }));
     } else {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_token" }));
@@ -95,10 +98,10 @@ trap 'kill $MOCK_PID $BACKEND_PID 2>/dev/null; exit ${FAIL:-1}' EXIT
 # --- backend on :3100 with Google pointed at the mock ---
 npm run build > /tmp/google-oauth-build.log 2>&1 || { echo "BUILD FAILED"; cat /tmp/google-oauth-build.log; exit 1; }
 set -a; [ -f .env ] && . ./.env; set +a
-PORT=3100 RATE_LIMIT_GLOBAL=10000 \
+PORT=$PORT RATE_LIMIT_GLOBAL=10000 \
   GOOGLE_CLIENT_ID=test-google-client-id \
   GOOGLE_CLIENT_SECRET=test-secret \
-  GOOGLE_REDIRECT_URI=http://localhost:3100/auth/google/callback \
+  GOOGLE_REDIRECT_URI=http://localhost:$PORT/auth/google/callback \
   GOOGLE_TOKEN_URL="$MOCK/token" \
   GOOGLE_USERINFO_URL="$MOCK/userinfo" \
   GOOGLE_JWKS_URL="$MOCK/jwks" \

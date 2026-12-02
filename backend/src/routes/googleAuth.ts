@@ -8,6 +8,7 @@ import {
   createRefreshToken,
   getProjectByRef,
   issueUserSession,
+  issueUserRefreshToken,
   type ProjectIdentity,
 } from "../auth";
 import { config, googleOAuthConfigured, publicBaseUrl } from "../env";
@@ -229,7 +230,7 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
     // users — there is no privileged role. A new account is created
     // with a random unusable password; Google is its only way in.
     let found = await pool.query(
-      "SELECT id, email FROM forge.console_users WHERE email = $1",
+      "SELECT id, email, banned FROM forge.console_users WHERE email = $1",
       [email],
     );
     if (found.rows.length === 0) {
@@ -240,6 +241,9 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
       );
     }
     const row = found.rows[0];
+    // Fase 2 item 14: a banned/disabled console account cannot sign in
+    // again via OAuth (its refresh tokens are already revoked).
+    if (row.banned) throw new ApiError(401, "account is disabled");
     const token = signConsoleToken({
       id: row.id,
       email: row.email,
@@ -344,8 +348,10 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
           "this email is already linked to a different Google account",
         );
       }
+      // Fase 2 item 8: Google already verified this inbox (see
+      // verifyIdToken/fetchUserinfo above), so the user is verified.
       await pool.query(
-        "UPDATE forge.users SET metadata = metadata || $1::jsonb, last_sign_in_at = now() WHERE id = $2",
+        "UPDATE forge.users SET metadata = metadata || $1::jsonb, last_sign_in_at = now(), email_verified = true, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $2",
         [JSON.stringify({ google_sub: sub }), row.id],
       );
       user = { id: row.id, email: row.email, created_at: row.created_at };
@@ -353,16 +359,17 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
       assertSignupAllowed(settings);
       const unusable = await hashPassword(crypto.randomBytes(32).toString("hex"));
       const { rows } = await pool.query(
-        `INSERT INTO forge.users (project_ref, email, password_hash, metadata)
-         VALUES ($1,$2,$3,$4::jsonb) RETURNING id, email, created_at`,
+        `INSERT INTO forge.users (project_ref, email, password_hash, metadata, email_verified, email_verified_at)
+         VALUES ($1,$2,$3,$4::jsonb, true, now()) RETURNING id, email, created_at`,
         [ref, email, unusable, JSON.stringify({ google_sub: sub })],
       );
       user = rows[0];
       isNew = true;
     }
-    const { token } = await issueUserSession(project, user.id, user.email, req);
+    const { token, sessionId } = await issueUserSession(project, user.id, user.email, req);
+    const refreshToken = await issueUserRefreshToken(project, user.id, sessionId, req);
     await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
     await triggerAuthHooks(project, isNew ? "signup" : "login", { id: user.id, email: user.email });
-    return reply.send({ user: { id: user.id, email: user.email, created_at: user.created_at }, token });
+    return reply.send({ user: { id: user.id, email: user.email, created_at: user.created_at }, token, refresh_token: refreshToken });
   });
 }

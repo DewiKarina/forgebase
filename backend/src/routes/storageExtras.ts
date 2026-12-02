@@ -22,6 +22,9 @@ import {
   getStoragePolicy,
   signSignedUrl,
   storage,
+  getBucketUploadLimit,
+  uploadSizeError,
+  resolveFreePath,
 } from "./storage";
 
 export function forbidden(msg = "forbidden"): ApiError {
@@ -194,7 +197,21 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
 
   // ---- 3.4 Resumable uploads ----
   // POST /storage/v1/:ref/buckets/:bucket/resumable/init (api key)
-  // {path, total_size, total_chunks, chunk_size, mime?} -> {upload_id, chunk_size, total_chunks}
+  // {path, total_size, total_chunks, chunk_size, mime?, overwrite?}
+  // -> {upload_id, chunk_size, total_chunks}
+  // Size limit (Fase 2 item 12): total_size is checked against the
+  // bucket's effective limit (bucket max_upload_bytes -> project
+  // setting -> 50 MiB default; 0 = explicitly unlimited) HERE, before
+  // any chunk is accepted, and re-checked at completion in case the
+  // limit was lowered while the upload was in flight. Oversized init
+  // answers 400. Per-chunk sizes are already pinned by the init
+  // contract (chunk i must be exactly chunk_size, the last exactly
+  // total_size - chunk_size * (total_chunks - 1)), so the total can
+  // never grow past the declared total_size.
+  // Overwrite (Fase 2 item 12): {overwrite: false} stores the
+  // assembled file under a free name (hello.txt -> hello-2.txt) at
+  // completion, like the single-upload route. Default true PRESERVES
+  // the Fase 1 behaviour (completion always overwrote its target).
   app.post(
     "/storage/v1/:ref/buckets/:bucket/resumable/init",
     async (req, reply) => {
@@ -222,14 +239,22 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
       if (totalSize > 0 && totalChunks !== Math.ceil(totalSize / chunkSize)) {
         throw badRequest("total_chunks must equal ceil(total_size / chunk_size)");
       }
+      if (body.overwrite !== undefined && typeof body.overwrite !== "boolean") {
+        throw badRequest("overwrite must be a boolean");
+      }
+      const overwrite = body.overwrite === undefined ? true : body.overwrite;
+      const limit = await getBucketUploadLimit(ref, bucket);
+      if (Number.isFinite(limit) && totalSize > limit) {
+        throw uploadSizeError(limit, totalSize);
+      }
       const mime =
         typeof body.mime === "string" && body.mime ? body.mime : mimeFor(filePath);
       const { rows } = await pool.query(
         `INSERT INTO forge.resumable_uploads
-           (project_ref, bucket, path, total_size, total_chunks, chunk_size, mime)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
-         RETURNING id, project_ref, bucket, path, total_size, total_chunks, chunk_size, mime, status, created_at`,
-        [ref, bucket, filePath, totalSize, totalChunks, chunkSize, mime],
+           (project_ref, bucket, path, total_size, total_chunks, chunk_size, mime, overwrite)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         RETURNING id, project_ref, bucket, path, total_size, total_chunks, chunk_size, mime, overwrite, status, created_at`,
+        [ref, bucket, filePath, totalSize, totalChunks, chunkSize, mime, overwrite],
       );
       const upload = rows[0];
       fs.mkdirSync(uploadChunksDir(ref, upload.id), { recursive: true });
@@ -241,6 +266,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
         total_chunks: Number(upload.total_chunks),
         chunk_size: Number(upload.chunk_size),
         mime: upload.mime,
+        overwrite: upload.overwrite,
       });
     },
   );
@@ -355,7 +381,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
       };
       const access = await requireProjectAccess(req, ref);
       const { rows } = await pool.query(
-        `SELECT id, path, total_size, total_chunks, mime, status
+        `SELECT id, path, total_size, total_chunks, mime, status, overwrite
            FROM forge.resumable_uploads
           WHERE id = $1 AND project_ref = $2 AND bucket = $3`,
         [id, ref, bucket],
@@ -382,7 +408,6 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
       // is always local scratch, even with the S3 driver — an
       // interrupted assembly just leaves temp files behind), then store
       // the result through the active storage driver (disk or S3).
-      // Resumable completion always overwrites the target path.
       const tmpTarget = path.join(
         os.tmpdir(),
         `forgebase-assemble-${id}-${Date.now()}`,
@@ -408,10 +433,24 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
           `assembled file is ${size} bytes, expected ${up.total_size}`,
         );
       }
+      // Size limit re-check (Fase 2 item 12): the limit may have been
+      // lowered after init — an assembled file above the CURRENT limit
+      // is rejected 400 and never stored.
+      const limit = await getBucketUploadLimit(ref, bucket);
+      if (Number.isFinite(limit) && size > limit) {
+        fs.rmSync(tmpTarget, { force: true });
+        throw uploadSizeError(limit, size);
+      }
+      // Overwrite (Fase 2 item 12): overwrite=true (default, Fase 1
+      // behaviour) replaces the target path; overwrite=false stores
+      // under the first free name (hello.txt -> hello-2.txt).
+      const targetPath = up.overwrite
+        ? safeRelPath(up.path)
+        : await resolveFreePath(ref, bucket, safeRelPath(up.path));
       await storage.put(
         ref,
         bucket,
-        safeRelPath(up.path),
+        targetPath,
         fs.createReadStream(tmpTarget),
         up.mime,
       );
@@ -420,7 +459,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
         `INSERT INTO forge.files (project_ref, bucket, path, size, mime)
          VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT (project_ref, bucket, path) DO UPDATE SET size = EXCLUDED.size, mime = EXCLUDED.mime`,
-        [ref, bucket, up.path, size, up.mime],
+        [ref, bucket, targetPath, size, up.mime],
       );
       await pool.query(
         "UPDATE forge.resumable_uploads SET status = 'completed', updated_at = now() WHERE id = $1",
@@ -428,8 +467,8 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
       );
       fs.rmSync(uploadChunksDir(ref, id), { recursive: true, force: true });
       return reply.send({
-        path: up.path,
-        url: `/storage/v1/${ref}/buckets/${bucket}/${encodeURIComponent(up.path)}`,
+        path: targetPath,
+        url: `/storage/v1/${ref}/buckets/${bucket}/${encodeURIComponent(targetPath)}`,
         size,
         mime: up.mime,
       });
@@ -612,6 +651,19 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
   });
 
   // PUT /s3/v1/:ref/:bucket/* — PutObject
+  // Overwrite (Fase 2 item 12): like real S3, PutObject ALWAYS
+  // overwrites the same key — there is no no-clobber mode on this
+  // path, and no ?overwrite flag (S3 clients expect PUT = replace).
+  // Size limit (Fase 2 item 12): the bucket's effective limit
+  // (bucket max_upload_bytes -> project setting -> 50 MiB default;
+  // 0 = explicitly unlimited) is enforced on the buffered body
+  // before anything is stored — an oversized body answers 400
+  // EntityTooLarge in S3 XML and the old object is left untouched.
+  // (Fastify buffers the raw body before this handler runs, bounded
+  // by its 10 MiB bodyLimit, so for this path "before storing" means
+  // before storage.put, not before the bytes reach the server
+  // process. A Content-Length pre-check would add nothing: the body
+  // is already fully buffered when the handler sees it.)
   app.put("/s3/v1/:ref/:bucket/*", async (req, reply) => {
     const { ref, bucket } = req.params as { ref: string; bucket: string; "*": string };
     const key = safeRelPath((req.params as { "*": string })["*"] || "");
@@ -623,6 +675,10 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     );
     if (b.rows.length === 0) {
       return s3Error(reply, 404, "NoSuchBucket", `bucket not found: ${bucket}`);
+    }
+    const limit = await getBucketUploadLimit(project.ref, bucket);
+    if (Number.isFinite(limit) && body.length > limit) {
+      return s3Error(reply, 400, "EntityTooLarge", `object of ${body.length} bytes exceeds the max upload size of ${limit} bytes for this bucket`);
     }
     const mime =
       (typeof req.headers["content-type"] === "string" &&

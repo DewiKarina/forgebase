@@ -10,9 +10,7 @@ import {
   qi,
   validateColumns,
   validateValue,
-  validateFilterValue,
-  parseFilter,
-  OP_SQL,
+  appendQueryFilters,
   ColumnDef,
   ApiError,
   dbError,
@@ -305,11 +303,13 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
     // select=
     let selectSql = "*";
+    let selectCols: string[] | null = null;
     if (typeof q.select === "string" && q.select.trim()) {
       const wanted = q.select.split(",").map((s) => s.trim()).filter(Boolean);
       for (const w of wanted) {
         if (!colNames.has(w)) throw badRequest(`unknown column in select: ${w}`);
       }
+      selectCols = wanted;
       selectSql = wanted.map((w) => qi(w)).join(", ");
     }
 
@@ -321,23 +321,14 @@ export function registerTableRoutes(app: FastifyInstance): void {
       orderSql = `ORDER BY ${qi(m[1])} ${m[2].toUpperCase()}`;
     }
 
-    // filters: every other query param is <col>=eq.<val>
-    const where: string[] = [];
+    // filters: every other query param is <col>=<op>.<val>, plus the
+    // logic params or/and/not (see util.logicFilterSql). All values are
+    // bound parameters — never interpolated.
     const params: unknown[] = [];
-    // Column defs for filter validation; `id` (uuid) and `created_at`
-    // (timestamp) are implicit columns present on every table.
     const filterDefs = new Map<string, ColumnDef>(cols.map((c) => [c.name, c]));
     filterDefs.set("id", { name: "id", type: "uuid", nullable: false });
     filterDefs.set("created_at", { name: "created_at", type: "timestamp", nullable: false });
-    for (const [key, raw] of Object.entries(q)) {
-      if (["limit", "offset", "order", "select", "search"].includes(key)) continue;
-      if (!colNames.has(key)) throw badRequest(`unknown filter column: ${key}`);
-      if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
-      const { op, value } = parseFilter(raw);
-      validateFilterValue(filterDefs.get(key)!, op, value);
-      params.push(value);
-      where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
-    }
+    const where = appendQueryFilters(q, filterDefs, params, ["embed", "on_conflict"]);
     // search=: server-side substring search across every column (ILIKE
     // on the text cast). % and _ in the term are escaped so they match
     // literally; combined with the per-column filters above via AND.
@@ -361,6 +352,53 @@ export function registerTableRoutes(app: FastifyInstance): void {
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const tbl = `${qi(schema(ref))}.${qi(table)}`;
 
+    // embed=<table>[,<table>...]: one-level relation embed through the
+    // foreign key from this table to the named table. Each embedded row
+    // is the referenced row as a nested object under the table name,
+    // e.g. GET /books?embed=authors -> {data:[{..., authors:{...}}]}.
+    // The embedded table's own row-level policy and column privileges
+    // apply (service role bypasses both, as elsewhere).
+    const embedSelects: string[] = [];
+    const embedDenied = new Map<string, Set<string>>();
+    if (typeof q.embed === "string" && q.embed.trim()) {
+      const embedNames: string[] = [];
+      for (const e of q.embed.split(",")) {
+        const name = e.trim();
+        if (!name) continue;
+        if (!isValidIdent(name)) throw badRequest(`invalid embed table: ${name}`);
+        if (!embedNames.includes(name)) embedNames.push(name);
+      }
+      for (const emb of embedNames) {
+        await getTableDef(ref, emb).catch(() => {
+          throw badRequest(`unknown embed table: ${emb}`);
+        });
+        const fkCols = cols.filter((c) => c.references && c.references.table === emb);
+        if (fkCols.length === 0)
+          throw badRequest(`no foreign key from ${table} to ${emb}`);
+        if (fkCols.length > 1)
+          throw badRequest(
+            `ambiguous embed ${emb}: multiple foreign keys (${fkCols.map((c) => c.name).join(", ")})`,
+          );
+        const fk = fkCols[0];
+        const refCol = fk.references!.column;
+        const embPolicy = await policyFilterWhere(ref, emb, role, "select", params, user);
+        const embWhere =
+          `${qi("e")}.${qi(refCol)} = ${qi("t")}.${qi(fk.name)}` +
+          (embPolicy ? ` AND ${embPolicy}` : "");
+        embedSelects.push(
+          `(SELECT to_jsonb(e) FROM ${qi(schema(ref))}.${qi(emb)} e WHERE ${embWhere}) AS ${qi(emb)}`,
+        );
+        embedDenied.set(emb, await deniedReadColumns(ref, emb, role));
+      }
+    }
+    // With an embed the main table needs an alias (`t`) so the
+    // correlated subquery can reference its foreign-key column.
+    const rowsSelect =
+      embedSelects.length === 0
+        ? selectSql
+        : `${selectCols === null ? "t.*" : selectCols.map((w) => `t.${qi(w)}`).join(", ")}, ${embedSelects.join(", ")}`;
+    const rowsFrom = embedSelects.length === 0 ? tbl : `${tbl} t`;
+
     // Safety net: any remaining invalid literal (e.g. LIKE on a uuid
     // column) is a client error (400 via dbError), never a 500.
     let countRes: { rows: { c: number }[] };
@@ -368,7 +406,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     try {
       countRes = await pool.query(`SELECT count(*)::int AS c FROM ${tbl} ${whereSql}`, params);
       rowsRes = await pool.query(
-        `SELECT ${selectSql} FROM ${tbl} ${whereSql} ${orderSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        `SELECT ${rowsSelect} FROM ${rowsFrom} ${whereSql} ${orderSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, limit, offset],
       );
     } catch (err) {
@@ -377,7 +415,24 @@ export function registerTableRoutes(app: FastifyInstance): void {
     // Column privileges: a role denied read on a column gets results
     // without that column (service role bypasses).
     const denied = await deniedReadColumns(ref, table, role);
-    return { data: stripDeniedColumns(rowsRes.rows, denied), count: countRes.rows[0].c };
+    let data = stripDeniedColumns(rowsRes.rows, denied);
+    if (embedDenied.size > 0) {
+      data = data.map((row) => {
+        const out = { ...row };
+        for (const [emb, deniedSet] of embedDenied) {
+          const v = out[emb];
+          if (v && typeof v === "object" && !Array.isArray(v)) {
+            const cleaned: Record<string, unknown> = {};
+            for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+              if (!deniedSet.has(k)) cleaned[k] = val;
+            }
+            out[emb] = cleaned;
+          }
+        }
+        return out;
+      });
+    }
+    return { data, count: countRes.rows[0].c };
   });
 
   // POST /api/v1/:ref/tables/:table (api key) -> row
@@ -390,6 +445,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
     await checkPolicy(ref, table, role, "insert", body, user);
     await checkColumnWrite(ref, table, role, Object.keys(body));
     const byName = new Map(cols.map((c) => [c.name, c]));
+    // `id` is implicit on every table but may be supplied explicitly
+    // (validated as uuid) — upsert by id depends on it.
+    byName.set("id", { name: "id", type: "uuid", nullable: false });
     const names: string[] = [];
     const values: unknown[] = [];
     for (const [key, val] of Object.entries(body)) {
@@ -402,11 +460,48 @@ export function registerTableRoutes(app: FastifyInstance): void {
       if (col.nullable === false && !(col.name in body))
         throw badRequest(`column ${col.name} is required`);
     }
+    // Upsert: POST ?on_conflict=<col>[,<col>...] inserts, or updates
+    // the conflicting row when the key already exists (PostgREST
+    // `resolution=merge-duplicates` semantics, key named explicitly).
+    // The conflict target must be a real unique constraint / primary
+    // key, and the body must carry at least one non-key column to
+    // update. 201 when a row was inserted, 200 when one was updated.
+    const onConflictRaw = (req.query as Record<string, string | undefined>).on_conflict;
+    let conflictCols: string[] | null = null;
+    if (typeof onConflictRaw === "string" && onConflictRaw.trim()) {
+      conflictCols = onConflictRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (conflictCols.length === 0) throw badRequest("on_conflict must name at least one column");
+      const known = new Set([...cols.map((c) => c.name), "id"]);
+      for (const c of conflictCols) {
+        if (!isValidIdent(c) || !known.has(c))
+          throw badRequest(`unknown on_conflict column: ${c}`);
+      }
+      if (new Set(conflictCols).size !== conflictCols.length)
+        throw badRequest("duplicate column in on_conflict");
+      if (!(await hasUniqueConstraint(ref, table, conflictCols)))
+        throw badRequest(
+          `on_conflict columns (${conflictCols.join(", ")}) are not a unique constraint on ${table} — add a unique index first`,
+        );
+      const updatable = names.filter((n) => !conflictCols!.includes(n));
+      if (updatable.length === 0)
+        throw badRequest("upsert needs at least one non-conflict column to update");
+    }
     const placeholders = values.map((_, i) => `$${i + 1}`).join(", ");
-    const sql =
-      names.length > 0
-        ? `INSERT INTO ${qi(schema(ref))}.${qi(table)} (${names.map(qi).join(", ")}) VALUES (${placeholders}) RETURNING *`
-        : `INSERT INTO ${qi(schema(ref))}.${qi(table)} DEFAULT VALUES RETURNING *`;
+    let sql: string;
+    if (conflictCols) {
+      const updatable = names.filter((n) => !conflictCols!.includes(n));
+      sql =
+        `INSERT INTO ${qi(schema(ref))}.${qi(table)} (${names.map(qi).join(", ")}) ` +
+        `VALUES (${placeholders}) ` +
+        `ON CONFLICT (${conflictCols.map(qi).join(", ")}) DO UPDATE SET ` +
+        updatable.map((c) => `${qi(c)} = EXCLUDED.${qi(c)}`).join(", ") +
+        ` RETURNING *, (xmax = 0) AS _fb_inserted`;
+    } else {
+      sql =
+        names.length > 0
+          ? `INSERT INTO ${qi(schema(ref))}.${qi(table)} (${names.map(qi).join(", ")}) VALUES (${placeholders}) RETURNING *`
+          : `INSERT INTO ${qi(schema(ref))}.${qi(table)} DEFAULT VALUES RETURNING *`;
+    }
     let rows: Record<string, unknown>[];
     try {
       rows = (await pool.query(sql, values)).rows;
@@ -414,6 +509,17 @@ export function registerTableRoutes(app: FastifyInstance): void {
       throw dbError(err);
     }
     const row = rows[0];
+    if (conflictCols) {
+      const inserted = (row as Record<string, unknown>)._fb_inserted === true;
+      delete (row as Record<string, unknown>)._fb_inserted;
+      // An upsert that updated an existing row must also pass the
+      // update policy (service role bypasses, as elsewhere).
+      if (!inserted) await checkPolicy(ref, table, role, "update", row, user);
+      const event = inserted ? "INSERT" : "UPDATE";
+      broadcast({ project: ref, table, event, row });
+      void fireWebhooks(ref, table, event, row, null);
+      return reply.code(inserted ? 201 : 200).send(row);
+    }
     broadcast({ project: ref, table, event: "INSERT", row }); // fallback emit
     void fireWebhooks(ref, table, "INSERT", row, null);
     return reply.code(201).send(row);
@@ -458,7 +564,13 @@ export function registerTableRoutes(app: FastifyInstance): void {
       throw dbError(err);
     }
     for (const row of rows) {
-      broadcast({ project: ref, table, event: "UPDATE", row });
+      broadcast({
+        project: ref,
+        table,
+        event: "UPDATE",
+        row,
+        old_row: oldById.get(String(row.id)) ?? null,
+      });
       void fireWebhooks(ref, table, "UPDATE", row, oldById.get(String(row.id)) ?? null);
     }
     return rows;
@@ -505,15 +617,35 @@ export function buildWhere(
   const filterDefs = new Map<string, ColumnDef>(cols.map((c) => [c.name, c]));
   filterDefs.set("id", { name: "id", type: "uuid", nullable: false });
   filterDefs.set("created_at", { name: "created_at", type: "timestamp", nullable: false });
-  const where: string[] = [];
-  for (const [key, raw] of Object.entries(q)) {
-    if (["limit", "offset", "order", "select"].includes(key)) continue;
-    if (!colNames.has(key)) throw badRequest(`unknown filter column: ${key}`);
-    if (typeof raw !== "string") throw badRequest(`invalid filter for ${key}`);
-    const { op, value } = parseFilter(raw);
-    validateFilterValue(filterDefs.get(key)!, op, value);
-    params.push(value);
-    where.push(`${qi(key)} ${OP_SQL[op]} $${params.length}`);
-  }
+  const where = appendQueryFilters(q, filterDefs, params, ["embed", "on_conflict"]);
   return { sql: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
+}
+
+/** True when the project table has a unique index (or primary key)
+ * covering exactly `columns` (order-insensitive) — the precondition
+ * for an upsert ON CONFLICT target. */
+async function hasUniqueConstraint(
+  ref: string,
+  table: string,
+  columns: string[],
+): Promise<boolean> {
+  const { rows } = await pool.query(
+    // string_agg (not array_agg): node-postgres returns array_agg(name)
+    // as the unparsed string "{id}", while string_agg gives plain text.
+    // Column names are [a-z0-9_]+, so a comma split is safe.
+    `SELECT string_agg(a.attname, ',' ORDER BY k.ord) AS cols
+       FROM pg_index ix
+       JOIN pg_class c ON c.oid = ix.indrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+      WHERE n.nspname = $1 AND c.relname = $2 AND ix.indisunique
+      GROUP BY ix.indexrelid`,
+    [projectSchema(ref), table],
+  );
+  const wanted = [...columns].sort();
+  return rows.some((r) => {
+    const got = String(r.cols).split(",").sort();
+    return got.length === wanted.length && got.every((v, i) => v === wanted[i]);
+  });
 }

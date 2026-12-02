@@ -33,6 +33,9 @@ export type ChangeHandler = (change: {
   event: string;
   row: Record<string, unknown> | null;
   old_row: Record<string, unknown> | null;
+  /** True when forge.notify_change() truncated the payload (row over
+   * pg_notify's 8 KiB cap): row/old_row then carry only the row id. */
+  truncated?: boolean;
 }) => void;
 
 export async function startListener(onChange: ChangeHandler): Promise<void> {
@@ -54,6 +57,7 @@ export async function startListener(onChange: ChangeHandler): Promise<void> {
         event: string;
         row: Record<string, unknown> | null;
         old_row: Record<string, unknown> | null;
+        truncated?: boolean;
       };
       // TG_TABLE_SCHEMA is `p_<ref>`; strip the prefix for clients.
       if (data.project.startsWith("p_")) data.project = data.project.slice(2);

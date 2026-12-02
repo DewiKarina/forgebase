@@ -39,6 +39,22 @@ def _fail(message, status=None):
     return None, {"message": message, "status": status}
 
 
+def _unwrap_rpc_rows(body):
+    """Shape the backend's RPC rows (``{"data": [...]}``, one dict per
+    row, one key per output column) into what ``rpc()`` returns: None
+    for a ``void`` function (``{"ok": True}`` and no ``data``), the
+    single value for a one-row one-column result, a list of plain
+    values when every row has exactly one column (scalar SETOF), and
+    the row dicts unchanged otherwise (multi-column SETOF/TABLE)."""
+    if not isinstance(body, dict) or body.get("data") is None:
+        return None
+    rows = body["data"] if isinstance(body["data"], list) else []
+    if not all(isinstance(r, dict) and len(r) == 1 for r in rows):
+        return rows
+    values = [next(iter(r.values())) for r in rows]
+    return values[0] if len(values) == 1 else values
+
+
 def _read_jwt_claim(token, claim):
     """Read one claim from a JWT payload without verifying (client-side only)."""
     try:
@@ -484,6 +500,44 @@ class ForgeBaseClient:
     def from_(self, table):
         """Query builder for a table. (``from`` is a Python keyword.)"""
         return QueryBuilder(self._state, table)
+
+    def rpc(self, name, args=None):
+        """Call a Postgres function registered with the backend (POST
+        /api/v1/:ref/rpc/:name), supabase-py style:
+        ``fb.rpc("add_numbers", {"a": 2, "b": 3})``.
+
+        Auth follows the client: the signed-in end-user JWT when there
+        is a session (``authenticated`` role), else the console JWT
+        (``service`` role), else the project API key (``service`` for
+        the service key, ``anon`` for the anon key). Backend errors
+        (403 not allowed for this role, 404 unknown function, 400
+        bad/missing argument) come back as ``(None, {"message", "status"})``,
+        never as a raise.
+
+        Return shape: a ``void`` function returns ``(None, None)``; a
+        scalar function returns the value itself; a single-column SETOF
+        returns a list of values; a multi-column SETOF/TABLE returns a
+        list of row dicts (one key per output column, exactly as the
+        backend sends them).
+        """
+        state = self._state
+        if state.user_token:
+            token = "user"
+        elif state.console_token:
+            token = "console"
+        else:
+            token = "apikey"
+        data, error = _request(
+            state,
+            "/api/v1/%s/rpc/%s"
+            % (state.ref, urllib.parse.quote(name, safe="")),
+            method="POST",
+            body={"args": args if args is not None else {}},
+            token=token,
+        )
+        if error is not None:
+            return None, error
+        return _unwrap_rpc_rows(data), None
 
     def set_console_token(self, token):
         """Set (or clear) the console JWT used by ``client.console``."""

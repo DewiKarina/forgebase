@@ -10,6 +10,7 @@ import {
   requireConsoleProject,
   requireEndUser,
   issueUserSession,
+  issueUserRefreshToken,
   type ProjectIdentity,
 } from "../auth";
 import { config, smtpConfigured, publicBaseUrl } from "../env";
@@ -25,6 +26,44 @@ function isEmail(s: unknown): s is string {
 
 function hashToken(raw: string): string {
   return crypto.createHash("sha256").update(raw).digest("hex");
+}
+
+/* ------------------------------------------------------------------ */
+/* Email verification on signup (Fase 2 item 8)                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * DECISION — verification is MARK-ONLY, not a login gate.
+ *
+ * Fase 1 behaviour is preserved exactly: signup still issues a session
+ * JWT immediately and login still succeeds before verification. The
+ * signup/login/me responses now carry `email_verified` so clients can
+ * tell the user to confirm, and a confirmation email is sent at signup.
+ * Blocking login before verification would silently change Fase 1
+ * behaviour for every existing client (and break the Fase 1 E2E tests
+ * that sign up then immediately use the token), so it is deliberately
+ * NOT done here. If a project later wants to gate login, that is a
+ * separate, explicit product decision (e.g. a per-project setting).
+ *
+ * Flow: signup -> confirm token (SHA-256 hash in forge.auth_tokens,
+ * kind='confirm', 24 h TTL, single use; a new token invalidates any
+ * previous unused confirm token for the user) -> email via the
+ * 'confirm' template (SMTP when configured, else forge.outbox; the
+ * raw token is only ever inside the emailed link, never in an API
+ * response) -> GET/POST /auth/:ref/confirm?token=... sets
+ * email_verified=true + email_verified_at.
+ */
+export const CONFIRM_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Create a confirm token and email it with the 'confirm' template. */
+export async function sendEmailConfirmation(
+  projectRef: string,
+  userId: string,
+  email: string,
+): Promise<void> {
+  const raw = await createAuthToken(projectRef, userId, "confirm", CONFIRM_TOKEN_TTL_MS);
+  const link = `${publicBaseUrl()}/auth/${projectRef}/confirm?token=${raw}`;
+  await sendAuthEmail(projectRef, "confirm", email, link);
 }
 
 /* ------------------------------------------------------------------ */
@@ -264,13 +303,16 @@ export async function triggerAuthHooks(
 /* Shared helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/** Token kinds stored in forge.auth_tokens (see migration 005 + 018). */
+export type AuthTokenKind = "reset" | "magic" | "confirm";
+
 /** Create a single-use token row; any previous unused token of the
  * same kind for the user is invalidated. Returns the raw token (the
  * caller emails it once; only the hash is stored). */
 async function createAuthToken(
   projectRef: string,
   userId: string,
-  kind: "reset" | "magic",
+  kind: AuthTokenKind,
   ttlMs: number,
 ): Promise<string> {
   const raw = crypto.randomBytes(32).toString("base64url");
@@ -290,7 +332,7 @@ async function createAuthToken(
 async function consumeAuthToken(
   projectRef: string,
   raw: string,
-  kind: "reset" | "magic",
+  kind: AuthTokenKind,
 ): Promise<{ userId: string; email: string }> {
   const { rows } = await pool.query(
     `SELECT t.id, t.user_id, t.expires_at, t.used_at, u.email
@@ -310,7 +352,7 @@ async function consumeAuthToken(
 async function findTokenRow(
   projectRef: string,
   raw: string,
-  kind: "reset" | "magic",
+  kind: AuthTokenKind,
 ): Promise<{ userId: string; email: string } | null> {
   const { rows } = await pool.query(
     `SELECT t.user_id, t.expires_at, t.used_at, u.email
@@ -435,10 +477,11 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
       );
       return { mfa_required: true, mfa_token: mfaToken };
     }
-    const { token } = await issueUserSession(project, userId, email, req);
+    const { token, sessionId } = await issueUserSession(project, userId, email, req);
+    const refreshToken = await issueUserRefreshToken(project, userId, sessionId, req);
     await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [userId]);
     await triggerAuthHooks(project, "login", { id: userId, email });
-    return { user: { id: userId, email }, token };
+    return { user: { id: userId, email }, token, refresh_token: refreshToken };
   };
   app.post(
     "/auth/:ref/magic-link/verify",
@@ -456,6 +499,66 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
     if (!q.token) throw badRequest("token required");
     return verifyMagic(req, ref, q.token);
   });
+
+  // ---- 2.x Email verification on signup (Fase 2 item 8) -------------
+  // GET /auth/:ref/confirm?token=… and POST /auth/:ref/confirm {token}
+  // — the link from the signup confirmation email. Consumes the
+  // single-use token (400 when missing, already used or expired) and
+  // sets email_verified=true. The raw token is never returned by the
+  // API; only the emailed link carries it.
+  const confirmEmail = async (ref: string, raw: string) => {
+    await getProjectByRef(ref);
+    const { userId, email } = await consumeAuthToken(ref, raw, "confirm");
+    const { rows } = await pool.query(
+      `UPDATE forge.users
+          SET email_verified = true, email_verified_at = COALESCE(email_verified_at, now())
+        WHERE id = $1 AND project_ref = $2
+        RETURNING id, email, email_verified`,
+      [userId, ref],
+    );
+    if (rows.length === 0) throw badRequest("invalid or expired token");
+    return { ok: true, email, email_verified: true };
+  };
+  app.post(
+    "/auth/:ref/confirm",
+    { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } },
+    async (req) => {
+      const { ref } = req.params as { ref: string };
+      const body = (req.body || {}) as Record<string, unknown>;
+      if (typeof body.token !== "string" || !body.token) throw badRequest("token required");
+      return confirmEmail(ref, body.token);
+    },
+  );
+  app.get("/auth/:ref/confirm", async (req) => {
+    const { ref } = req.params as { ref: string };
+    const q = req.query as Record<string, string | undefined>;
+    if (!q.token) throw badRequest("token required");
+    return confirmEmail(ref, q.token);
+  });
+
+  // POST /auth/:ref/resend-confirmation {email} — always 200 (no user
+  // enumeration). Sends a fresh confirm email when the user exists, is
+  // not banned and is not verified yet; the new token invalidates any
+  // previous unused confirm token for that user.
+  app.post(
+    "/auth/:ref/resend-confirmation",
+    { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } },
+    async (req) => {
+      const { ref } = req.params as { ref: string };
+      await getProjectByRef(ref);
+      const body = (req.body || {}) as Record<string, unknown>;
+      if (isEmail(body.email)) {
+        const { rows } = await pool.query(
+          "SELECT id, email, banned, email_verified FROM forge.users WHERE project_ref = $1 AND email = $2",
+          [ref, body.email],
+        );
+        if (rows.length > 0 && !rows[0].banned && !rows[0].email_verified) {
+          await sendEmailConfirmation(ref, rows[0].id, rows[0].email);
+        }
+      }
+      return { ok: true };
+    },
+  );
 
   // ---- 2.7 MFA TOTP (end-users) -------------------------------------
   // POST /auth/:ref/mfa/enroll (user JWT) -> {secret, otpauth_url}.
@@ -518,10 +621,11 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
       if (!rows[0].mfa_enabled || !rows[0].mfa_secret)
         throw badRequest("MFA is not enabled for this user");
       if (!verifyTotp(rows[0].mfa_secret, body.code)) throw new ApiError(401, "invalid code");
-      const { token } = await issueUserSession(project, rows[0].id, rows[0].email, req);
+      const { token, sessionId } = await issueUserSession(project, rows[0].id, rows[0].email, req);
+      const refreshToken = await issueUserRefreshToken(project, rows[0].id, sessionId, req);
       await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [rows[0].id]);
       await triggerAuthHooks(project, "login", { id: rows[0].id, email: rows[0].email });
-      return { user: { id: rows[0].id, email: rows[0].email }, token };
+      return { user: { id: rows[0].id, email: rows[0].email }, token, refresh_token: refreshToken };
     },
   );
 

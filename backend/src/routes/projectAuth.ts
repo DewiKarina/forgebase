@@ -5,6 +5,10 @@ import {
   hashPassword,
   checkPassword,
   issueUserSession,
+  issueUserRefreshToken,
+  rotateUserRefreshToken,
+  revokeUserRefreshToken,
+  revokeAllUserSessionsAndRefreshTokens,
   getProjectByRef,
   requireEndUser,
   requireConsoleUser,
@@ -13,7 +17,7 @@ import {
 import { badRequest, ApiError } from "../util";
 import { config } from "../env";
 import { logAudit } from "./audit";
-import { verifyCaptcha, triggerAuthHooks } from "./authExtras";
+import { verifyCaptcha, triggerAuthHooks, sendEmailConfirmation } from "./authExtras";
 import { getProjectSettings, assertSignupAllowed } from "./projectSettings";
 
 /** Requests/minute allowed on auth routes (0 in env = effectively off). */
@@ -50,12 +54,24 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       [ref, body.email, hash],
     );
     const user = rows[0];
-    const { token } = await issueUserSession(project, user.id, user.email, req);
+    const { token, sessionId } = await issueUserSession(project, user.id, user.email, req);
+    const refreshToken = await issueUserRefreshToken(project, user.id, sessionId, req);
     await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
+    // Fase 2 item 8: send the signup confirmation email (confirm
+    // template; SMTP when configured, else forge.outbox). Best effort:
+    // a mail failure must not fail the signup itself — Fase 1 signup
+    // behaviour (201 + session JWT) is preserved.
+    try {
+      await sendEmailConfirmation(ref, user.id, user.email);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[auth] failed to send confirmation email:", (err as Error).message);
+    }
     await triggerAuthHooks(project, "signup", { id: user.id, email: user.email });
     return reply.code(201).send({
-      user: { id: user.id, email: user.email, created_at: user.created_at },
+      user: { id: user.id, email: user.email, created_at: user.created_at, email_verified: false },
       token,
+      refresh_token: refreshToken,
     });
   });
 
@@ -71,7 +87,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       throw badRequest("email and password required");
     await verifyCaptcha(body);
     const { rows } = await pool.query(
-      "SELECT id, email, password_hash, banned, mfa_enabled FROM forge.users WHERE project_ref = $1 AND email = $2",
+      "SELECT id, email, password_hash, banned, mfa_enabled, email_verified FROM forge.users WHERE project_ref = $1 AND email = $2",
       [ref, body.email],
     );
     if (rows.length === 0) throw new ApiError(401, "invalid credentials");
@@ -87,10 +103,51 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       );
       return reply.send({ mfa_required: true, mfa_token: mfaToken });
     }
-    const { token } = await issueUserSession(project, user.id, user.email, req);
+    const { token, sessionId } = await issueUserSession(project, user.id, user.email, req);
+    const refreshToken = await issueUserRefreshToken(project, user.id, sessionId, req);
     await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
     await triggerAuthHooks(project, "login", { id: user.id, email: user.email });
-    return reply.send({ user: { id: user.id, email: user.email }, token });
+    // Fase 2 item 8: login is NOT blocked before verification (mark-only,
+    // see authExtras.ts) — the flag is reported so clients can prompt.
+    return reply.send({ user: { id: user.id, email: user.email, email_verified: user.email_verified }, token, refresh_token: refreshToken });
+  });
+
+  // POST /auth/:ref/refresh {refresh_token} -> {user, token, refresh_token}
+  // Fase 2 item 16: exchanges a valid end-user refresh token for a fresh
+  // session/JWT + a fresh refresh token (rotation: the old refresh token
+  // is deleted and its session revoked, so it is single-use). A revoked,
+  // expired, unknown or banned-user token gets 401.
+  app.post("/auth/:ref/refresh", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
+    const { ref } = req.params as { ref: string };
+    const project = await getProjectByRef(ref);
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.refresh_token !== "string" || !body.refresh_token)
+      throw badRequest("refresh_token required");
+    const { user, token, refreshToken } = await rotateUserRefreshToken(
+      project,
+      body.refresh_token,
+      req,
+    );
+    return reply.send({
+      user: { id: user.userId, email: user.email },
+      token,
+      refresh_token: refreshToken,
+    });
+  });
+
+  // POST /auth/:ref/refresh/revoke {refresh_token} -> {revoked: true}
+  // Fase 2 item 16: revokes one refresh token (presented as proof of
+  // possession). Afterwards the token cannot be refreshed (401). The
+  // live access session is left alone — only future refreshes stop.
+  app.post("/auth/:ref/refresh/revoke", { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } }, async (req, reply) => {
+    const { ref } = req.params as { ref: string };
+    const project = await getProjectByRef(ref);
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.refresh_token !== "string" || !body.refresh_token)
+      throw badRequest("refresh_token required");
+    const revoked = await revokeUserRefreshToken(project, body.refresh_token);
+    if (!revoked) throw new ApiError(401, "invalid refresh token");
+    return reply.send({ revoked: true });
   });
 
   // GET /auth/:ref/me (end-user JWT) -> {user}
@@ -98,7 +155,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     const identity = await requireEndUser(req, ref);
     const { rows } = await pool.query(
-      "SELECT id, email, created_at FROM forge.users WHERE id = $1 AND project_ref = $2",
+      "SELECT id, email, created_at, email_verified FROM forge.users WHERE id = $1 AND project_ref = $2",
       [identity.userId, ref],
     );
     if (rows.length === 0) throw new ApiError(404, "user not found");
@@ -119,7 +176,7 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       [ref],
     );
     const { rows } = await pool.query(
-      `SELECT id, email, created_at, banned, metadata, last_sign_in_at FROM forge.users
+      `SELECT id, email, created_at, banned, metadata, last_sign_in_at, email_verified FROM forge.users
         WHERE project_ref = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
       [ref, limit, offset],
     );
@@ -157,6 +214,12 @@ export function registerProjectAuthRoutes(app: FastifyInstance): void {
       params,
     );
     if (rows.length === 0) throw new ApiError(404, "user not found");
+    // Fase 2 item 7: banning kills every live session + refresh token
+    // immediately — an old token must stop working, not just fail the
+    // next login. Unbanning does not resurrect revoked sessions.
+    if (body.banned === true) {
+      await revokeAllUserSessionsAndRefreshTokens(ref, id);
+    }
     await logAudit(user.email, "user.update", ref, { user_id: id, fields: sets.map((s) => s.split(" ")[0]) });
     return rows[0];
   });

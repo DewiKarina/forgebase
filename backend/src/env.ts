@@ -123,8 +123,19 @@ export const config = {
   // Default off: a bare backend on localhost must not redirect.
   forceHttps: process.env.FORCE_HTTPS === "true",
   // Rate limits (requests per minute per IP). 0 disables that bucket.
+  //  - RATE_LIMIT_AUTH (default 100): ember auth (console + project
+  //    signup/login), tidak berubah (Fase 1).
+  //  - RATE_LIMIT_PROJECT_PER_MINUTE (default 300): batas UTAMA, per
+  //    proyek (Fase 2 item 11, src/rateLimit.ts). Proyek boleh
+  //    menimpanya lewat pengaturan `rate_limit_per_minute`.
+  //  - RATE_LIMIT_GLOBAL (default 5000): HANYA pengaman darurat —
+  //    plafon per IP di semua proyek, jauh di atas batas per proyek,
+  //    supaya satu proyek yang boros tidak mematikan proyek lain.
+  //    Dulu defaultnya 300 dan menjadi satu-satunya ember; sejak Fase 2
+  //    item 11 ember itu tidak lagi menjadi pembatas utama.
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
-  rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
+  rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 5000),
+  rateLimitProject: Number(process.env.RATE_LIMIT_PROJECT_PER_MINUTE || 300),
   // Edge function execution timeout (ms). External APIs are slower than
   // the own DB API, so the default is 30 s. A hung function is aborted
   // when the timeout fires — it can never run forever.
