@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useRef, useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 // Small shared UI primitives — dark-neutral professional styling.
 
@@ -262,10 +262,21 @@ export function looksLikeJson(value: string): boolean {
 // highlighted code with highlightLine (same font metrics as the textarea);
 // the textarea on top has transparent text and a visible caret, so typing,
 // paste, selection and undo behave like a normal textarea while the user
-// sees coloured code. Both live inside one scroll container, so no scroll
-// syncing is needed. Tab inserts two spaces instead of moving focus.
+// sees coloured code.
+//
+// Scrolling (pola standar, tidak melawan browser): the textarea IS the
+// scroller (overflow-auto). Its scroll handler only READS scrollLeft /
+// scrollTop and shifts the <pre> behind it with a CSS transform, and shifts
+// the line-number gutter (a plain flex column OUTSIDE the scroller) with
+// translateY. Nothing ever writes scrollTop/scrollLeft inside a scroll
+// handler, so the browser can never fight back into a runaway loop.
+// Tab inserts two spaces instead of moving focus.
 
-const CODE_LINE_HEIGHT = 24; // text-xs leading-6
+const CODE_LINE_HEIGHT = 24; // leading-6 — 24px per baris, cocok untuk text 16px (mobile) maupun text-xs (desktop)
+
+// 16px di viewport kecil (ambang auto-zoom iOS Safari) dan text-xs di sm+;
+// leading tetap 6 (24px) supaya CODE_LINE_HEIGHT tetap cocok.
+const CODE_FONT_CLS = 'font-mono text-[16px] leading-6 sm:text-xs sm:leading-6';
 
 export function CodeEditor({
   id,
@@ -289,6 +300,9 @@ export function CodeEditor({
   const lines = value.split('\n');
   const label = LANG_LABELS[lang] ?? (lang || 'code');
   const height = rows * CODE_LINE_HEIGHT + 24; // + py-3 top/bottom padding
+  const [plainMode, setPlainMode] = useState(false);
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
 
   function handleTab(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
     if (e.key !== 'Tab') return;
@@ -303,19 +317,27 @@ export function CodeEditor({
     });
   }
 
-  // The textarea must never scroll on its own: its text would slide out of
-  // alignment with the <pre> underneath. Hand any scroll it tries to do to
-  // the shared scroll container instead, then reset it.
-  function handleTextareaScroll(e: React.UIEvent<HTMLTextAreaElement>) {
+  // Sinkronisasi scroll: textarea adalah scroller-nya sendiri. Handler ini
+  // HANYA membaca offset lalu menggeser <pre> dan gutter dengan transform —
+  // tidak pernah menulis scrollTop/scrollLeft, jadi tidak ada loop.
+  function handleScroll(e: React.UIEvent<HTMLTextAreaElement>) {
     const ta = e.currentTarget;
-    if (ta.scrollLeft === 0 && ta.scrollTop === 0) return;
-    const scroller = ta.closest('[data-code-scroll]') as HTMLElement | null;
-    if (scroller) {
-      scroller.scrollLeft += ta.scrollLeft;
-      scroller.scrollTop += ta.scrollTop;
+    const { scrollLeft, scrollTop } = ta;
+    if (preRef.current) {
+      preRef.current.style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
     }
-    ta.scrollLeft = 0;
-    ta.scrollTop = 0;
+    if (gutterRef.current) {
+      gutterRef.current.style.transform = `translateY(${-scrollTop}px)`;
+    }
+    // Deteksi otomatis ketidaksejajaran: kalau tinggi konten <pre> dan
+    // textarea selisih lebih dari satu baris, metrik font tidak cocok —
+    // alihkan ke mode teks biasa supaya kode tetap terbaca.
+    if (!plainMode && preRef.current) {
+      const preHeight = Math.max(preRef.current.scrollHeight, ta.clientHeight);
+      if (Math.abs(preHeight - ta.scrollHeight) > CODE_LINE_HEIGHT) {
+        setPlainMode(true);
+      }
+    }
   }
 
   return (
@@ -324,51 +346,68 @@ export function CodeEditor({
     >
       <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
-        <span className="text-[11px] text-zinc-600">
-          {lines.length} {lines.length === 1 ? 'line' : 'lines'}
+        <span className="flex items-center gap-2">
+          <span className="text-[11px] text-zinc-600">
+            {lines.length} {lines.length === 1 ? 'line' : 'lines'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setPlainMode((p) => !p)}
+            className="rounded px-2 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            title={plainMode ? 'Tampilkan highlight syntax' : 'Tampilkan sebagai teks biasa'}
+          >
+            {plainMode ? 'Highlight' : 'Teks biasa'}
+          </button>
         </span>
       </div>
-      <div data-code-scroll className="overflow-auto" style={{ height }}>
-        <div className="flex min-h-full w-max min-w-full">
-          <div
-            aria-hidden="true"
-            className="sticky left-0 z-10 select-none bg-[#0a0a0c] py-3 pr-3 pl-3 text-right text-zinc-600"
-          >
+      <div className="flex" style={{ height }}>
+        {/* Gutter: kolom flex biasa DI LUAR scroller — tidak pernah menutupi
+            teks saat scroll horizontal. Lebar berbasis ch supaya tidak
+            bergeser saat nomor baris jadi 2 digit; sinkron vertikal via
+            translateY(-scrollTop) dari handleScroll. */}
+        <div
+          aria-hidden="true"
+          className="shrink-0 select-none overflow-hidden bg-[#0a0a0c] py-3 text-right text-zinc-600"
+        >
+          <div ref={gutterRef} className={`min-w-[3ch] pr-3 pl-3 will-change-transform ${CODE_FONT_CLS}`}>
             {lines.map((_, i) => (
-              <div key={i} className="font-mono text-xs leading-6">
-                {i + 1}
-              </div>
+              <div key={i}>{i + 1}</div>
             ))}
           </div>
-          <div className="relative min-w-0 flex-1">
-            <pre
-              aria-hidden="true"
-              className="py-3 pr-4 font-mono text-xs leading-6 whitespace-pre text-zinc-200"
-              style={{ tabSize: 2 }}
-            >
-              {lines.map((line, i) => (
-                <div key={i} className="whitespace-pre">
-                  {line === '' ? '\u00a0' : highlightLine(line, lang)}
-                </div>
-              ))}
-            </pre>
-            <textarea
-              id={id}
-              value={value}
-              onChange={(e) => onChange(e.target.value)}
-              onKeyDown={handleTab}
-              onScroll={handleTextareaScroll}
-              rows={rows}
-              wrap="off"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              placeholder={placeholder}
-              disabled={disabled}
-              className="absolute inset-0 h-full w-full resize-none overflow-hidden bg-transparent py-3 pr-4 font-mono text-xs leading-6 whitespace-pre text-transparent caret-white outline-none placeholder:text-zinc-500 selection:bg-emerald-500/30"
-              style={{ tabSize: 2 }}
-            />
-          </div>
+        </div>
+        <div className="relative min-w-0 flex-1 overflow-hidden">
+          <pre
+            ref={preRef}
+            aria-hidden="true"
+            className={`absolute top-0 left-0 min-h-full w-max min-w-full py-3 pr-4 pl-3 whitespace-pre text-zinc-200 will-change-transform ${CODE_FONT_CLS} ${
+              plainMode ? 'hidden' : ''
+            }`}
+            style={{ tabSize: 2 }}
+          >
+            {lines.map((line, i) => (
+              <div key={i} className="whitespace-pre">
+                {line === '' ? '\u00a0' : highlightLine(line, lang)}
+              </div>
+            ))}
+          </pre>
+          <textarea
+            id={id}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onKeyDown={handleTab}
+            onScroll={handleScroll}
+            rows={rows}
+            wrap="off"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            placeholder={placeholder}
+            disabled={disabled}
+            className={`absolute inset-0 h-full w-full resize-none overflow-auto bg-transparent py-3 pr-4 pl-3 whitespace-pre caret-white outline-none placeholder:text-zinc-500 selection:bg-emerald-500/30 ${CODE_FONT_CLS} ${
+              plainMode ? 'text-zinc-200' : 'text-transparent'
+            }`}
+            style={{ tabSize: 2 }}
+          />
         </div>
       </div>
     </div>

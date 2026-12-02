@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test:code-editor": "node tests/code-editor-regression.cjs",
     "lint": "oxlint",
     "preview": "vite preview"
   },
