@@ -28,6 +28,7 @@ import { registerAuditRoutes } from "./routes/audit";
 import { registerDataAuditRoutes } from "./dataAudit";
 import { registerBatchRoutes } from "./routes/batch";
 import { registerDbExtrasRoutes } from "./routes/dbExtras";
+import { registerBackupRoutes } from "./routes/backup";
 import { registerPlatformExtrasRoutes, recordUsageRequest } from "./routes/platformExtras";
 import { registerProjectSettingsRoutes, enforceStorageSettings } from "./routes/projectSettings";
 import { registerLogRoutes } from "./routes/logs";
@@ -175,6 +176,7 @@ async function main(): Promise<void> {
   registerDataAuditRoutes(app);
   registerBatchRoutes(app);
   registerDbExtrasRoutes(app);
+  registerBackupRoutes(app);
   registerPlatformExtrasRoutes(app);
   registerPlatformBRoutes(app);
   registerMcpRoutes(app);

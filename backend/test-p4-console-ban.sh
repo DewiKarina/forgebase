@@ -19,6 +19,12 @@
 #   GET/POST/DELETE /api/v1/saved-queries        (dbExtras.ts)
 #   GET /api/v1/management/projects (token fbm_) (platformExtras.ts)
 # Akun kedua yang tidak di-ban harus tetap jalan normal.
+# TAMBAHAN Base Server item 1 — celah ban Realtime (WS):
+#   §2a  baseline WS sebelum ban (konsol A + end-user A subscribe/join)
+#   §3   ban end-user A via flag DB (tanpa cabut sesi)
+#   §4c  WS sesudah ban: konsol A + end-user A ditolak 401
+#   §5b  WS akun B (tidak di-ban) tetap subscribe/join
+#   (detail WS di test-p4-ws-ban.mjs)
 #
 # Men-start backend sendiri di :3013 melawan Postgres lokal, DB
 # throwaway forgebase_f4_console_ban (fresh tiap run).
@@ -145,6 +151,18 @@ check "buat proyek A 201" "[ \"$(code_of "$R")\" = 201 ]"
 REF_A=$(echo "$(body_of "$R")" | jq -r .ref)
 R=$(http POST "/api/v1/$REF_A/tables" "$TOKEN_A" '{"name":"todos","columns":[{"name":"title","type":"text","nullable":false}]}')
 check_code "tabel todos A 201" 201 "$(code_of "$R")"
+# Policy select untuk role authenticated — tanpa ini subscribe WS
+# end-user ditolak 403 default (bukan soal ban), baseline jadi tak valid.
+R=$(http POST "/api/v1/$REF_A/tables/todos/policies" "$TOKEN_A" '{"role":"authenticated","operation":"select","allowed":true}')
+check_code "policy authenticated select todos A 201" 201 "$(code_of "$R")"
+
+say "2a. Baseline WS (sebelum ban): konsol A + end-user A subscribe/join lolos"
+WS_STATE="$LOG_DIR/ws-state.json"
+if BASE="$BASE" WS_URL="ws://127.0.0.1:$PORT/realtime/v1" REF_A="$REF_A" TOKEN_A="$TOKEN_A" STATE_FILE="$WS_STATE" node test-p4-ws-ban.mjs before >>"$LOG" 2>&1; then
+  echo "PASS: WS baseline sebelum ban (konsol + end-user)" | tee -a "$LOG"; PASS=$((PASS+1));
+else
+  echo "FAIL: WS baseline sebelum ban — lihat $LOG" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("WS baseline sebelum ban");
+fi
 
 R=$(http GET /projects "$TOKEN_A")
 check_code "baseline GET /projects 200" 200 "$(code_of "$R")"
@@ -191,6 +209,16 @@ psqlq "UPDATE forge.console_users SET banned = true, banned_at = now(), banned_r
 check "DB: A banned=true" "[ \"$(psqlq "SELECT banned FROM forge.console_users WHERE email='$EMAIL_A'")\" = t ]"
 check "DB: refresh token A 0 (trigger cabut)" \
   "[ \"$(psqlq "SELECT count(*) FROM forge.refresh_tokens rt JOIN forge.console_users u ON u.id=rt.console_user_id WHERE u.email='$EMAIL_A'")\" = 0 ]"
+
+# Ban end-user A via flag DB SAJA (tanpa cabut sesi) — supaya WS
+# diuji terhadap cek banned di assertSessionLive, bukan sesi dicabut.
+EU_ID=$(jq -r .euId "$WS_STATE" 2>/dev/null || echo "")
+if [ -n "$EU_ID" ] && [ "$EU_ID" != "null" ]; then
+  psqlq "UPDATE forge.users SET banned = true WHERE id='$EU_ID'" >/dev/null
+  check "DB: end-user A banned=true" "[ \"$(psqlq "SELECT banned FROM forge.users WHERE id='$EU_ID'")\" = t ]"
+else
+  echo "FAIL: EU_ID tidak ditemukan di $WS_STATE" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("EU_ID state WS");
+fi
 
 say "4. Token LAMA A langsung ditolak 401 di semua route platform"
 R=$(http GET /projects "$TOKEN_A")
@@ -239,6 +267,13 @@ echo "$(body_of "$R")" | grep -q "account is disabled" \
   && echo "PASS: pesan fbm_ 'account is disabled'" | tee -a "$LOG" && PASS=$((PASS+1)) \
   || { echo "FAIL: pesan fbm_: $(body_of "$R")" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("pesan fbm_"); }
 
+say "4c. WS sesudah ban: konsol A + end-user A ditolak 401"
+if BASE="$BASE" WS_URL="ws://127.0.0.1:$PORT/realtime/v1" REF_A="$REF_A" TOKEN_A="$TOKEN_A" STATE_FILE="$WS_STATE" node test-p4-ws-ban.mjs after-a >>"$LOG" 2>&1; then
+  echo "PASS: WS sesudah ban (konsol + end-user A ditolak 401)" | tee -a "$LOG"; PASS=$((PASS+1));
+else
+  echo "FAIL: WS sesudah ban — lihat $LOG" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("WS sesudah ban");
+fi
+
 say "5. Akun B (tidak di-ban) tetap jalan normal"
 EMAIL_B="p4ban-b-$TS@forgebase.local"
 R=$(http POST /auth/signup "" "{\"email\":\"$EMAIL_B\",\"password\":\"P4BanPass123456\"}")
@@ -249,6 +284,8 @@ check_code "GET /projects token B 200" 200 "$(code_of "$R")"
 R=$(http POST /projects "$TOKEN_B" '{"name":"P4 Ban B"}')
 check "buat proyek B 201" "[ \"$(code_of "$R")\" = 201 ]"
 REF_B=$(echo "$(body_of "$R")" | jq -r .ref)
+R=$(http POST "/api/v1/$REF_B/tables" "$TOKEN_B" '{"name":"todos","columns":[{"name":"title","type":"text","nullable":false}]}')
+check_code "tabel todos B 201" 201 "$(code_of "$R")"
 R=$(http POST "/api/v1/projects/$REF_B/transfer" "$TOKEN_B" '{"org_id":null}')
 check_code "POST transfer token B 200" 200 "$(code_of "$R")"
 R=$(http GET /api/v1/organizations "$TOKEN_B")
@@ -268,6 +305,12 @@ R=$(http GET /api/v1/saved-queries "$TOKEN_B")
 check_code "GET /api/v1/saved-queries token B 200" 200 "$(code_of "$R")"
 R=$(http GET /api/v1/management/projects "$MGMT_B")
 check_code "GET /api/v1/management/projects fbm_ B 200" 200 "$(code_of "$R")"
+
+if BASE="$BASE" WS_URL="ws://127.0.0.1:$PORT/realtime/v1" REF_A="$REF_A" TOKEN_A="$TOKEN_A" REF_B="$REF_B" TOKEN_B="$TOKEN_B" STATE_FILE="$WS_STATE" node test-p4-ws-ban.mjs after-b >>"$LOG" 2>&1; then
+  echo "PASS: WS akun B (tidak di-ban) tetap subscribe/join" | tee -a "$LOG"; PASS=$((PASS+1));
+else
+  echo "FAIL: WS akun B — lihat $LOG" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("WS akun B");
+fi
 
 stop_server
 echo "==================================================" | tee -a "$LOG"

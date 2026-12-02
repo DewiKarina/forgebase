@@ -29,6 +29,26 @@
  *  - Migrasi TIDAK dibungkus dalam satu transaksi luar: beberapa file
  *    (004, 010) mengandung blok BEGIN/COMMIT sendiri. Satu file yang
  *    gagal tidak dicatat, jadi start berikutnya mencoba lagi.
+ *  - Perilaku gagal (Tim ForgeBase Base Server, Item 6):
+ *    (a) GAGAL CEPAT — satu migrasi yang gagal menghentikan startup
+ *        dengan exit code non-zero dan TIDAK PERNAH melanjutkan ke
+ *        listen(). Server tidak boleh jalan dengan skema setengah jadi.
+ *        Dulu scripts/railway-start.sh menelan kegagalan ini
+ *        ("WARNING: migration failed, continuing to start") — itu
+ *        sudah dihapus; lihat railway-start.sh.
+ *    (b) Error per file JELAS — error yang dilempar menyebut nama file
+ *        migrasi, pesan + kode error dari database, dan apa yang harus
+ *        dilakukan operator.
+ *    (c) Retry HANYA untuk error koneksi transien (DB belum siap saat
+ *        deploy, mis. Postgres baru nyala): fase koneksi awal dicoba
+ *        ulang beberapa kali dengan jeda. Error SQL deterministik
+ *        (syntax error, tabel sudah ada, dsb.) TIDAK di-retry — retry
+ *        file migrasi yang gagal di tengah jalan bisa menjalankan ulang
+ *        statement yang sudah teraplikasi sebagian, dan migrasi baru
+ *        tidak dijamin idempotent seperti 001–027.
+ *    Jumlah percobaan / jeda bisa diubah operator lewat env
+ *    FORGEBASE_MIGRATION_CONNECT_RETRIES (default 5) dan
+ *    FORGEBASE_MIGRATION_CONNECT_RETRY_DELAY_MS (default 2000).
  *
  * Usage:  npm run migrate   (dev, via tsx)
  *         node dist/migrate.js   (production, after `npm run build`)
@@ -44,6 +64,89 @@ import { pool, closeDb } from "./db";
 loadEnv();
 
 export const MIGRATIONS_TABLE = "forge.schema_migrations";
+
+/**
+ * Error koneksi transien — DB belum siap / belum bisa dijangkau.
+ * Hanya kode-kode ini yang boleh di-retry (lihat withConnectionRetry).
+ * Kode error SQL deterministik (42xxx syntax, 42P07 sudah ada, 42501
+ * izin, 23xxx constraint, ...) sengaja TIDAK ada di sini: retry tidak
+ * akan memperbaikinya, dan mengulang file yang gagal di tengah jalan
+ * berisiko menjalankan ulang statement yang sudah teraplikasi.
+ *
+ *  - ECONNREFUSED / ECONNRESET / ETIMEDOUT / EAI_AGAIN / ENOTFOUND:
+ *    error jaringan Node saat pool belum bisa tersambung (DB belum
+ *    nyala, DNS/servis belum siap).
+ *  - 57P03 cannot_connect_now: Postgres sedang startup / recovery.
+ *  - 53300 too_many_connections: kehabisan slot koneksi sesaat.
+ *  - 08001 / 08006: gagal koneksi (sqlclient unable to establish /
+ *    connection failure) versi server-side.
+ */
+const TRANSIENT_CONNECTION_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "57P03",
+  "53300",
+  "08001",
+  "08006",
+]);
+
+function migrationConnectRetries(): number {
+  const n = Number(process.env.FORGEBASE_MIGRATION_CONNECT_RETRIES || 5);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 5;
+}
+
+function migrationConnectRetryDelayMs(): number {
+  const n = Number(process.env.FORGEBASE_MIGRATION_CONNECT_RETRY_DELAY_MS || 2000);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2000;
+}
+
+function isTransientConnectionError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && TRANSIENT_CONNECTION_CODES.has(code);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Jalankan `fn` (fase koneksi awal migrasi) dengan retry HANYA bila
+ * gagal karena DB belum bisa dijangkau. Setiap percobaan gagal dicatat
+ * supaya log deploy menunjukkan DB sempat belum siap lalu pulih —
+ * bukan diam-diam. Bila percobaan habis, error terakhir dilempar dengan
+ * pesan yang menyebut jumlah percobaan, supaya operator tahu ini soal
+ * konektivitas, bukan SQL yang salah.
+ */
+async function withConnectionRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  const attempts = migrationConnectRetries();
+  const delayMs = migrationConnectRetryDelayMs();
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientConnectionError(err) || attempt === attempts) break;
+      // eslint-disable-next-line no-console
+      console.log(
+        `[forgebase] migration: ${label} — database not reachable yet ` +
+          `(attempt ${attempt}/${attempts}): ${(err as Error).message} — ` +
+          `retrying in ${delayMs}ms`,
+      );
+      await sleep(delayMs);
+    }
+  }
+  const err = lastErr as Error;
+  throw new Error(
+    `Could not connect to the database during migration (${label}) after ` +
+      `${attempts} attempt(s): ${err.message}. ` +
+      `Check that Postgres is up and DATABASE_URL is correct, then redeploy. ` +
+      `Refusing to start.`,
+  );
+}
 
 export interface MigrationRecord {
   name: string;
@@ -177,7 +280,24 @@ export interface MigrationRunResult {
 export async function runMigrations(): Promise<MigrationRunResult> {
   const dir = path.join(__dirname, "..", "migrations");
   const files = listMigrationFiles(dir);
-  const trackerWasNew = await ensureMigrationsTable();
+  // Fase koneksi awal (buat tabel pelacak + baca catatan) — satu-satunya
+  // bagian yang di-retry, dan hanya untuk error koneksi transien.
+  // DDL di sini idempotent (IF NOT EXISTS), jadi aman diulang. Retry
+  // mengevaluasi ulang status tabel pelacak; itu tidak masalah karena
+  // backfill legacy hanya relevan untuk DB yang belum pernah dicatat.
+  const { trackerWasNew, recorded } = await withConnectionRetry(
+    "initial connection",
+    async () => {
+      const trackerWasNew = await ensureMigrationsTable();
+      const { rows } = await pool.query(
+        `SELECT name, checksum FROM ${MIGRATIONS_TABLE}`,
+      );
+      const recorded = new Map<string, string>(
+        rows.map((r: { name: string; checksum: string }) => [r.name, r.checksum]),
+      );
+      return { trackerWasNew, recorded };
+    },
+  );
   // DB legacy = tabel pelacak baru dibuat TAPI proyek sudah ada (DB ini
   // dimigrasi oleh migrate.ts lama yang tidak mencatat apa pun).
   let legacyDb = false;
@@ -194,12 +314,6 @@ export async function runMigrations(): Promise<MigrationRunResult> {
       );
     }
   }
-  const { rows } = await pool.query(
-    `SELECT name, checksum FROM ${MIGRATIONS_TABLE}`,
-  );
-  const recorded = new Map<string, string>(
-    rows.map((r: { name: string; checksum: string }) => [r.name, r.checksum]),
-  );
   const result: MigrationRunResult = { applied: [], skipped: [], backfilled: [] };
 
   for (const file of files) {
@@ -244,11 +358,39 @@ export async function runMigrations(): Promise<MigrationRunResult> {
         );
       }
     }
-    await pool.query(sql);
-    await pool.query(
-      `INSERT INTO ${MIGRATIONS_TABLE} (name, checksum) VALUES ($1, $2)`,
-      [file, checksum],
-    );
+    // Satu file gagal = seluruh startup GAGAL (fail fast). Error
+    // dibungkus dengan nama file + pesan database supaya log deploy
+    // langsung menunjukkan file mana yang rusak dan kenapa — bukan
+    // sekadar error pg tanpa konteks. File TIDAK dicatat, jadi start
+    // berikutnya mencoba lagi setelah SQL-nya diperbaiki. TIDAK ada
+    // retry di sini: error SQL itu deterministik, dan mengulang file
+    // yang gagal di tengah jalan bisa menjalankan ulang statement
+    // yang sudah teraplikasi sebagian.
+    try {
+      await pool.query(sql);
+      await pool.query(
+        `INSERT INTO ${MIGRATIONS_TABLE} (name, checksum) VALUES ($1, $2)`,
+        [file, checksum],
+      );
+    } catch (err) {
+      const pg = err as {
+        code?: string;
+        message: string;
+        detail?: string;
+        hint?: string;
+      };
+      throw new Error(
+        `Migration ${file} FAILED: ${pg.message}` +
+          (pg.code ? ` (code ${pg.code})` : "") +
+          (pg.detail ? ` — ${pg.detail}` : "") +
+          (pg.hint ? ` Hint: ${pg.hint}` : "") +
+          ` The database may be left partially migrated; ${file} was NOT ` +
+          `recorded as applied and will be retried on the next start. ` +
+          `Fix the SQL in ${file} (never edit a migration that has already ` +
+          `been applied — write a NEW migration instead) and redeploy. ` +
+          `Refusing to start.`,
+      );
+    }
     // eslint-disable-next-line no-console
     console.log(`[forgebase] migration ${file} applied`);
     result.applied.push(file);
@@ -275,8 +417,18 @@ async function main(): Promise<void> {
 
 if (require.main === module) {
   main().catch((err) => {
+    // Fail fast dengan jejak yang jelas: baris FATAL + pesan error
+    // lengkap (nama file migrasi, error database, tindakan operator).
+    // Exit 1 supaya platform deploy (Railway/Render) menandai deploy
+    // ini GAGAL dan deployment lama tetap hidup — jangan pernah lanjut
+    // start server dengan skema setengah jadi.
     // eslint-disable-next-line no-console
-    console.error("[forgebase] migration failed:", err);
+    console.error(
+      "[forgebase] FATAL: migration failed — refusing to start. " +
+        "The server will NOT start with a partially-migrated database.",
+    );
+    // eslint-disable-next-line no-console
+    console.error(`[forgebase] ${(err as Error).message}`);
     process.exit(1);
   });
 }

@@ -11,8 +11,15 @@ echo "[railway-start] node $(node -v)"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/backend"
-node dist/migrate.js || echo "[railway-start] WARNING: migration failed, continuing to start."
+# Fail fast: bila migrasi gagal, script ini keluar non-zero (set -e)
+# dan Railway menandai deploy GAGAL — deployment lama tetap hidup.
+# JANGAN PERNAH menelan kegagalan migrasi lalu lanjut start server
+# ("WARNING: migration failed, continuing to start"): server yang jalan
+# dengan skema setengah jadi lebih berbahaya daripada deploy yang gagal.
+# Retry untuk DB yang belum siap sudah ditangani di dalam migrate.ts
+# (hanya error koneksi transien); error SQL deterministik langsung gagal.
+node dist/migrate.js
+echo "[railway-start] migrations OK"
 # No seeding: the first console user signs up in the dashboard
 # (or via Google sign-in) — there is no privileged account.
 exec node dist/index.js
-

@@ -202,6 +202,12 @@ Usage: forgebase <command> [args] [--flags]
   functions invoke --project <ref> --slug <slug> [--input <json>]
                                          Invoke a function (needs the project API key)
   users list --project <ref>             List end users of a project
+  backup export --project <ref> --file <export.json>
+                                         Export a whole project (schema + data + storage) to a JSON file
+  backup import --project <ref> --file <export.json>
+                                         Restore an export into an empty project
+  backup import --create <name> --file <export.json>
+                                         Create a project and restore an export into it
   version                                Print the CLI version
   help                                   Show this help
 `;
@@ -409,6 +415,62 @@ async function main() {
       return;
     }
     die("unknown functions subcommand — see `forgebase help`");
+  }
+
+  if (cmd === "backup") {
+    const [sub, ...rest] = args;
+    const token = await consoleToken();
+    const { flags } = parseArgs(rest);
+    if (sub === "export") {
+      const ref = await requireProject(flags);
+      const file = flags.file || flags.o;
+      if (!file) die("usage: forgebase backup export --project <ref> --file <export.json>");
+      const { status, data } = await api(`/api/v1/${encodeURIComponent(ref)}/export`, { token });
+      if (status !== 200) die(`HTTP ${status}: ${JSON.stringify(data)}`);
+      writeFileSync(file, JSON.stringify(data, null, 2));
+      console.log(`exported project ${ref} to ${file}`);
+      return;
+    }
+    if (sub === "import") {
+      const file = flags.file;
+      if (!file) die("usage: forgebase backup import [--project <ref> | --create <name>] --file <export.json>");
+      let ref = flags.project || flags.p;
+      if (flags.create && !ref) {
+        const { status, data } = await api("/projects", { method: "POST", token, body: { name: flags.create } });
+        if (status !== 201) die(`HTTP ${status}: ${JSON.stringify(data)}`);
+        ref = data.ref;
+        console.log(`created project ${ref}`);
+      }
+      if (!ref) die("usage: forgebase backup import [--project <ref> | --create <name>] --file <export.json>");
+      let buf;
+      try {
+        buf = readFileSync(file);
+      } catch {
+        die(`cannot read ${file}`);
+      }
+      const rc = loadRc();
+      const form = new FormData();
+      form.append("backup", new Blob([buf], { type: "application/json" }), "backup.json");
+      let res;
+      try {
+        res = await fetch(`${rc.url.replace(/\/$/, "")}/api/v1/${encodeURIComponent(ref)}/import`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        });
+      } catch (err) {
+        die(`cannot reach ${rc.url}: ${err.message}`);
+      }
+      const text = await res.text();
+      if (!res.ok) die(`HTTP ${res.status}: ${text}`);
+      try {
+        out(JSON.parse(text));
+      } catch {
+        console.log(text);
+      }
+      return;
+    }
+    die("unknown backup subcommand — see `forgebase help`");
   }
 
   if (cmd === "users") {

@@ -16,7 +16,7 @@ import {
   type BusMessage,
 } from "./realtimeBus";
 import { config } from "./env";
-import { getProjectByRef, getProjectByApiKey, getConsoleProjectAccess, type ProjectRole } from "./auth";
+import { assertSessionLive, getProjectByRef, getProjectByApiKey, getConsoleProjectAccess, type ProjectRole } from "./auth";
 import { checkPolicy } from "./routes/policies";
 import {
   ApiError,
@@ -511,17 +511,39 @@ async function verifyProjectToken(
     const consolePayload = jwt.verify(token, config.forgeJwtSecret) as jwt.JwtPayload;
     if (consolePayload.sub) {
       const access = await getConsoleProjectAccess(String(consolePayload.sub), ref);
-      if (access) return { role: "service" };
+      if (access) {
+        // Ban-check (Base Server item 1, celah A): WS melewati hook
+        // Fastify, jadi cek banned harus di sini — pola
+        // requireConsoleUserLive, tapi token datang dari pesan JSON,
+        // bukan header Authorization.
+        const { rows } = await pool.query(
+          "SELECT banned FROM forge.console_users WHERE id = $1",
+          [String(consolePayload.sub)],
+        );
+        if (rows.length === 0 || rows[0].banned)
+          throw new ApiError(401, "account is disabled");
+        return { role: "service" };
+      }
     }
-  } catch {
+  } catch (err) {
+    // ApiError dari cek banned di atas HARUS lolos — bukan kegagalan
+    // verifikasi JWT yang boleh jatuh ke cabang end-user.
+    if (err instanceof ApiError) throw err;
     // fall through to end-user JWT
   }
   try {
     const payload = jwt.verify(token, project.jwtSecret) as jwt.JwtPayload;
     if (payload.sub && payload.project === ref) {
+      // Ban-check end-user (Base Server item 1, celah B): sesi yang
+      // dicabut / pengguna yang di-ban harus ditolak meski JWT 7 hari
+      // masih hidup — sama seperti requireEndUser di REST.
+      await assertSessionLive(ref, String(payload.sid || ""));
       return { role: "authenticated", userId: String(payload.sub) };
     }
-  } catch {
+  } catch (err) {
+    // ApiError dari assertSessionLive HARUS lolos — bukan kegagalan
+    // verifikasi JWT yang boleh jatuh ke 401 generik.
+    if (err instanceof ApiError) throw err;
     // fall through to 401
   }
   throw new ApiError(401, "invalid token for this project");
