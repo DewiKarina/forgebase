@@ -341,10 +341,7 @@ curl -X POST -H "Content-Type: application/json" \\
       </Card>
 
       <Card>
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-zinc-100">API examples</h2>
-          <CopyButton text={curlExamples} label="Copy all" />
-        </div>
+        <h2 className="mb-3 text-sm font-semibold text-zinc-100">API examples</h2>
         <CodeBlock code={curlExamples} lang="bash" />
         <p className="mt-3 text-xs text-zinc-500">
           The table examples use <code className="font-mono">posts</code> as a placeholder — replace

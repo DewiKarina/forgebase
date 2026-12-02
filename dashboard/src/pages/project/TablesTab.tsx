@@ -621,7 +621,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
             <div className="space-y-2">
               {columns.map((col, i) => (
                 <div key={i} className="space-y-1 rounded-md border border-zinc-800/80 p-2">
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <Input
                       value={col.name}
                       onChange={(e) => {
@@ -631,6 +631,7 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                       }}
                       placeholder="column name"
                       aria-label={`Column ${i + 1} name`}
+                      className="min-w-0 flex-1"
                     />
                     <Select
                       value={col.type}

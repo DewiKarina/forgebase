@@ -81,7 +81,10 @@ export default function ProjectLayout({
     if (keysVersion > 0) setKeys(getProjectKeys(ref));
   }, [keysVersion, ref]);
 
-  const titles: Record<ProjectPage, string> = {
+  // 'keys' belum ada di union ProjectPage (router.ts, dibuat Worker 3):
+  // map dilonggarkan ke Record<string, string> agar judulnya bisa
+  // ditambahkan di sini tanpa mengubah logika pemuatan proyek/key.
+  const titles: Record<string, string> = {
     overview: 'Project overview',
     usage: 'Usage',
     advisors: 'Advisors',
@@ -94,6 +97,7 @@ export default function ProjectLayout({
     secrets: 'Secrets',
     realtime: 'Realtime',
     api: 'API Docs',
+    keys: 'Kunci API',
     settings: 'Project Settings',
     logs: 'Logs',
     webhooks: 'Database Webhooks',

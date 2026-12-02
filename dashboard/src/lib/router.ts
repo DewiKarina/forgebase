@@ -27,6 +27,7 @@ export type ProjectPage =
   | 'secrets'
   | 'realtime'
   | 'api'
+  | 'keys'
   | 'settings'
   | 'logs'
   | 'webhooks'
@@ -49,6 +50,7 @@ const PROJECT_PAGES: ProjectPage[] = [
   'secrets',
   'realtime',
   'api',
+  'keys',
   'settings',
   'logs',
   'webhooks',

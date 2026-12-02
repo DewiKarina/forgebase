@@ -67,7 +67,29 @@ interface FunctionSchedule {
   next_run_at?: string | null;
 }
 
+// ---------------------------------------------------------------------------
+// Tabs inside the Functions page (route stays #/project/:ref/functions).
+// ---------------------------------------------------------------------------
+
+const TABS = [
+  { id: 'functions', label: 'Fungsi' },
+  { id: 'invoke', label: 'Invoke' },
+  { id: 'logs', label: 'Log' },
+  { id: 'versions', label: 'Versi & Jadwal' },
+  { id: 'api', label: 'API Reference' },
+] as const;
+
+type FunctionsTabId = (typeof TABS)[number]['id'];
+
+function isTabId(value: string | null): value is FunctionsTabId {
+  return (TABS as readonly { id: string }[]).some((t) => t.id === value);
+}
+
 export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: string | null }) {
+  const [activeTab, setActiveTab] = useState<FunctionsTabId>(() => {
+    const saved = localStorage.getItem('forgebase-functions-tab');
+    return isTabId(saved) ? saved : 'functions';
+  });
   const [slug, setSlug] = useState('hello_world');
   const [code, setCode] = useState(HELLO_WORLD);
   const [deploying, setDeploying] = useState(false);
@@ -92,6 +114,11 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
   const [cronExpr, setCronExpr] = useState('* * * * *');
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+
+  function changeTab(id: FunctionsTabId) {
+    setActiveTab(id);
+    localStorage.setItem('forgebase-functions-tab', id);
+  }
 
   const loadFunctionDetails = useCallback(async (slug: string) => {
     setLogsLoading(true);
@@ -233,81 +260,106 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-2">
-      <Card>
-        <h2 className="mb-1 text-sm font-semibold text-zinc-100">Deploy edge function</h2>
-        <p className="mb-4 text-xs leading-relaxed text-zinc-500">
-          JavaScript stored in Postgres and run in a Node <code className="font-mono">vm</code> sandbox
-          (30s timeout, configurable with <code className="font-mono">EDGE_FUNCTION_TIMEOUT_MS</code>).
-          <code className="font-mono">fetch</code> can call the project's own DB API (api key injected)
-          and any public http(s) URL — a payment gateway, Google, WhatsApp API, any public API —
-          using secrets from <code className="font-mono">ctx.secrets</code> as headers. Private,
-          loopback, and link-local targets (including cloud metadata) are blocked, and redirects to
-          them are blocked too. Slugs allow only <code className="font-mono">[a-z0-9_]</code> —
-          no hyphens. The code is a function body: use <code className="font-mono">input</code> and{' '}
-          <code className="font-mono">ctx</code>, and <code className="font-mono">return</code> JSON.
-        </p>
-        <form onSubmit={deploy} className="space-y-3">
-          <div>
-            <label className={labelCls} htmlFor="fn-slug">Slug</label>
-            <Input id="fn-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="hello_world" pattern="[a-z0-9_]+" title="Lowercase letters, digits and underscores only — hyphens are rejected by the backend" />
-          </div>
-          <div>
-            <label className={labelCls} htmlFor="fn-code">Code</label>
-            <Textarea id="fn-code" rows={24} className="resize-y" value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={deploying || !slug.trim() || !code.trim()}>
-              {deploying ? 'Deploying…' : 'Deploy function'}
-            </Button>
-            <Button variant="secondary" onClick={() => setCode(HELLO_WORLD)}>
-              Reset to hello-world
-            </Button>
-            <Button variant="secondary" onClick={() => { setSlug('call_external_api'); setCode(EXTERNAL_EXAMPLE); }}>
-              Load external-API example
-            </Button>
-          </div>
-          <ErrorBox error={deployError} />
-        </form>
-        <div className="mt-4">
-          <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-400">
-            Deployed functions
-          </h3>
-          <ErrorBox error={listError} />
-          {listLoading ? (
-            <Spinner label="Loading functions…" />
-          ) : deployed.length === 0 ? (
-            <p className="text-xs text-zinc-500">No functions deployed yet.</p>
-          ) : (
-            <ul className="space-y-1">
-              {deployed.map((f) => (
-                <li key={f.slug}>
-                  <button
-                    type="button"
-                    className="font-mono text-sm text-emerald-300 hover:underline"
-                    onClick={() => { setInvokeSlug(f.slug); setSelectedSlug(f.slug); }}
-                  >
-                    {f.slug}
-                  </button>
-                  {f.version !== undefined && f.version !== null && (
-                    <span className="ml-2 text-xs text-zinc-500">v{f.version}</span>
-                  )}
-                  {f.cron && (
-                    <span className="ml-2 text-xs text-zinc-500">cron {f.cron}</span>
-                  )}
-                  {f.updated_at && (
-                    <span className="ml-2 text-xs text-zinc-500">
-                      {new Date(f.updated_at).toLocaleString()}
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </Card>
+    <div className="space-y-6">
+      <div
+        className="flex gap-1 overflow-x-auto border-b border-zinc-800"
+        role="tablist"
+        aria-label="Edge functions"
+      >
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === t.id}
+            onClick={() => changeTab(t.id)}
+            className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium ${
+              activeTab === t.id
+                ? 'border-emerald-500 text-zinc-50'
+                : 'border-transparent text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
 
-      <div className="space-y-6">
+      {activeTab === 'functions' && (
+        <Card>
+          <h2 className="mb-1 text-sm font-semibold text-zinc-100">Deploy edge function</h2>
+          <p className="mb-4 text-xs leading-relaxed text-zinc-500">
+            JavaScript stored in Postgres and run in a Node <code className="font-mono">vm</code> sandbox
+            (30s timeout, configurable with <code className="font-mono">EDGE_FUNCTION_TIMEOUT_MS</code>).
+            <code className="font-mono">fetch</code> can call the project's own DB API (api key injected)
+            and any public http(s) URL — a payment gateway, Google, WhatsApp API, any public API —
+            using secrets from <code className="font-mono">ctx.secrets</code> as headers. Private,
+            loopback, and link-local targets (including cloud metadata) are blocked, and redirects to
+            them are blocked too. Slugs allow only <code className="font-mono">[a-z0-9_]</code> —
+            no hyphens. The code is a function body: use <code className="font-mono">input</code> and{' '}
+            <code className="font-mono">ctx</code>, and <code className="font-mono">return</code> JSON.
+          </p>
+          <form onSubmit={deploy} className="space-y-3">
+            <div>
+              <label className={labelCls} htmlFor="fn-slug">Slug</label>
+              <Input id="fn-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="hello_world" pattern="[a-z0-9_]+" title="Lowercase letters, digits and underscores only — hyphens are rejected by the backend" />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="fn-code">Code</label>
+              <Textarea id="fn-code" rows={24} className="resize-y" value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={deploying || !slug.trim() || !code.trim()}>
+                {deploying ? 'Deploying…' : 'Deploy function'}
+              </Button>
+              <Button variant="secondary" onClick={() => setCode(HELLO_WORLD)}>
+                Reset to hello-world
+              </Button>
+              <Button variant="secondary" onClick={() => { setSlug('call_external_api'); setCode(EXTERNAL_EXAMPLE); }}>
+                Load external-API example
+              </Button>
+            </div>
+            <ErrorBox error={deployError} />
+          </form>
+          <div className="mt-4">
+            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              Deployed functions
+            </h3>
+            <ErrorBox error={listError} />
+            {listLoading ? (
+              <Spinner label="Loading functions…" />
+            ) : deployed.length === 0 ? (
+              <p className="text-xs text-zinc-500">No functions deployed yet.</p>
+            ) : (
+              <ul className="space-y-1">
+                {deployed.map((f) => (
+                  <li key={f.slug} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <button
+                      type="button"
+                      className="font-mono text-sm text-emerald-300 hover:underline"
+                      onClick={() => { setInvokeSlug(f.slug); setSelectedSlug(f.slug); }}
+                    >
+                      {f.slug}
+                    </button>
+                    {f.version !== undefined && f.version !== null && (
+                      <span className="text-xs text-zinc-500">v{f.version}</span>
+                    )}
+                    {f.cron && (
+                      <span className="text-xs text-zinc-500">cron {f.cron}</span>
+                    )}
+                    {f.updated_at && (
+                      <span className="text-xs text-zinc-500">
+                        {new Date(f.updated_at).toLocaleString()}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {activeTab === 'invoke' && (
         <Card>
           <h2 className="mb-1 text-sm font-semibold text-zinc-100">Invoke function</h2>
           <p className="mb-4 text-xs text-zinc-500">
@@ -339,7 +391,9 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
             </div>
           )}
         </Card>
+      )}
 
+      {activeTab === 'logs' && (
         <Card>
           <h2 className="mb-1 text-sm font-semibold text-zinc-100">
             Logs — <span className="font-mono">{selectedSlug}</span>
@@ -349,12 +403,12 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
             Secret values are never stored — a logged secret appears as [redacted].
           </p>
           <ErrorBox error={logsError} />
-          <div className="mb-3 flex gap-2">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Button variant="secondary" onClick={() => loadFunctionDetails(selectedSlug)}>
               Refresh logs
             </Button>
             <select
-              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200"
+              className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200"
               value={selectedSlug}
               onChange={(e) => { setSelectedSlug(e.target.value); setInvokeSlug(e.target.value); }}
             >
@@ -370,7 +424,7 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
           ) : (
             <ul className="max-h-80 space-y-1 overflow-y-auto font-mono text-xs">
               {logs.map((l) => (
-                <li key={l.id} className="rounded bg-zinc-900 px-2 py-1">
+                <li key={l.id} className="overflow-x-auto rounded bg-zinc-900 px-2 py-1">
                   <span className="text-zinc-500">{new Date(l.created_at).toLocaleString()}</span>{' '}
                   <span className={l.level === 'error' ? 'text-red-300' : 'text-emerald-300'}>[{l.level}]</span>{' '}
                   <span className="text-zinc-400">({l.trigger})</span>{' '}
@@ -380,80 +434,87 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
             </ul>
           )}
         </Card>
+      )}
 
-        <Card>
-          <h2 className="mb-1 text-sm font-semibold text-zinc-100">
-            Versions — <span className="font-mono">{selectedSlug}</span>
-          </h2>
-          <p className="mb-3 text-xs text-zinc-500">
-            Every deploy is kept. Rolling back deploys the old code as a new version —
-            history is never changed.
-          </p>
-          <ErrorBox error={versionsError} />
-          <ErrorBox error={rollbackError} />
-          {versions.length === 0 ? (
-            <p className="text-xs text-zinc-500">No versions yet.</p>
-          ) : (
-            <ul className="space-y-1 text-xs">
-              {versions.map((v, i) => (
-                <li key={v.version} className="flex flex-wrap items-center gap-2 rounded bg-zinc-900 px-2 py-1">
-                  <span className="font-mono text-zinc-200">v{v.version}</span>
-                  {i === 0 && <span className="text-emerald-300">current</span>}
-                  <span className="text-zinc-500">{new Date(v.created_at).toLocaleString()}</span>
-                  {v.created_by && <span className="text-zinc-500">{v.created_by}</span>}
-                  {i !== 0 && (
-                    <Button variant="secondary" onClick={() => rollback(v.version)}>
-                      Roll back to v{v.version}
-                    </Button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
+      {activeTab === 'versions' && (
+        <div className="space-y-6">
+          <Card>
+            <h2 className="mb-1 text-sm font-semibold text-zinc-100">
+              Versions — <span className="font-mono">{selectedSlug}</span>
+            </h2>
+            <p className="mb-3 text-xs text-zinc-500">
+              Every deploy is kept. Rolling back deploys the old code as a new version —
+              history is never changed.
+            </p>
+            <ErrorBox error={versionsError} />
+            <ErrorBox error={rollbackError} />
+            {versions.length === 0 ? (
+              <p className="text-xs text-zinc-500">No versions yet.</p>
+            ) : (
+              <ul className="space-y-1 text-xs">
+                {versions.map((v, i) => (
+                  <li key={v.version} className="flex flex-wrap items-center gap-2 rounded bg-zinc-900 px-2 py-1">
+                    <span className="font-mono text-zinc-200">v{v.version}</span>
+                    {i === 0 && <span className="text-emerald-300">current</span>}
+                    <span className="text-zinc-500">{new Date(v.created_at).toLocaleString()}</span>
+                    {v.created_by && <span className="text-zinc-500">{v.created_by}</span>}
+                    {i !== 0 && (
+                      <Button variant="secondary" onClick={() => rollback(v.version)}>
+                        Roll back to v{v.version}
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
 
-        <Card>
-          <h2 className="mb-1 text-sm font-semibold text-zinc-100">
-            Schedule (cron) — <span className="font-mono">{selectedSlug}</span>
-          </h2>
-          <p className="mb-3 text-xs text-zinc-500">
-            Standard 5-field cron (minute hour day-of-month month day-of-week, UTC).
-            The server ticker checks every 10 seconds and invokes due functions with{' '}
-            <code className="font-mono">ctx.trigger === 'cron'</code>. Every run is
-            recorded (see Logs) with its status.
-          </p>
-          <form onSubmit={saveSchedule} className="space-y-3">
-            <div>
-              <label className={labelCls} htmlFor="cron-expr">Cron expression</label>
-              <Input id="cron-expr" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="* * * * *" />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button type="submit" disabled={savingSchedule || !cronExpr.trim()}>
-                {savingSchedule ? 'Saving…' : 'Set schedule'}
-              </Button>
-              {schedule && (
-                <Button variant="secondary" onClick={clearSchedule}>
-                  Clear schedule
+          <Card>
+            <h2 className="mb-1 text-sm font-semibold text-zinc-100">
+              Schedule (cron) — <span className="font-mono">{selectedSlug}</span>
+            </h2>
+            <p className="mb-3 text-xs text-zinc-500">
+              Standard 5-field cron (minute hour day-of-month month day-of-week, UTC).
+              The server ticker checks every 10 seconds and invokes due functions with{' '}
+              <code className="font-mono">ctx.trigger === 'cron'</code>. Every run is
+              recorded (see Logs) with its status.
+            </p>
+            <form onSubmit={saveSchedule} className="space-y-3">
+              <div>
+                <label className={labelCls} htmlFor="cron-expr">Cron expression</label>
+                <Input id="cron-expr" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="* * * * *" />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={savingSchedule || !cronExpr.trim()}>
+                  {savingSchedule ? 'Saving…' : 'Set schedule'}
                 </Button>
-              )}
-            </div>
-            <ErrorBox error={scheduleError} />
-          </form>
-          {schedule && (
-            <dl className="mt-3 space-y-1 text-xs text-zinc-400">
-              <div><dt className="inline text-zinc-500">Expression: </dt><dd className="inline font-mono text-zinc-200">{schedule.cron}</dd></div>
-              <div><dt className="inline text-zinc-500">Next run: </dt><dd className="inline">{schedule.next_run_at ? new Date(schedule.next_run_at).toLocaleString() : '—'}</dd></div>
-              <div><dt className="inline text-zinc-500">Last run: </dt><dd className="inline">{schedule.last_run_at ? `${new Date(schedule.last_run_at).toLocaleString()} — ${schedule.last_status}` : 'never'}</dd></div>
-              {schedule.last_error && (
-                <div><dt className="inline text-zinc-500">Last error: </dt><dd className="inline text-red-300">{schedule.last_error}</dd></div>
-              )}
-            </dl>
-          )}
-        </Card>
+                {schedule && (
+                  <Button variant="secondary" onClick={clearSchedule}>
+                    Clear schedule
+                  </Button>
+                )}
+              </div>
+              <ErrorBox error={scheduleError} />
+            </form>
+            {schedule && (
+              <dl className="mt-3 space-y-1 text-xs text-zinc-400">
+                <div><dt className="inline text-zinc-500">Expression: </dt><dd className="inline font-mono break-all text-zinc-200">{schedule.cron}</dd></div>
+                <div><dt className="inline text-zinc-500">Next run: </dt><dd className="inline">{schedule.next_run_at ? new Date(schedule.next_run_at).toLocaleString() : '—'}</dd></div>
+                <div><dt className="inline text-zinc-500">Last run: </dt><dd className="inline">{schedule.last_run_at ? `${new Date(schedule.last_run_at).toLocaleString()} — ${schedule.last_status}` : 'never'}</dd></div>
+                {schedule.last_error && (
+                  <div><dt className="inline text-zinc-500">Last error: </dt><dd className="inline break-words text-red-300">{schedule.last_error}</dd></div>
+                )}
+              </dl>
+            )}
+          </Card>
+        </div>
+      )}
 
+      {activeTab === 'api' && (
         <Card>
           <h2 className="mb-2 text-sm font-semibold text-zinc-100">API reference</h2>
           <CodeBlock
+            lang="bash"
             code={`# Deploy (console JWT)
 curl -X POST -H "Authorization: Bearer <CONSOLE_JWT>" \\
   -H "Content-Type: application/json" \\
@@ -473,7 +534,7 @@ curl -X POST ${API_URL}/functions/v1/${ref}/hello_world/versions/1/rollback
 curl -X POST -d '{"cron":"* * * * *"}' ${API_URL}/functions/v1/${ref}/hello_world/schedule`}
           />
         </Card>
-      </div>
+      )}
     </div>
   );
 }

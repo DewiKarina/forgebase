@@ -15,6 +15,7 @@ import FunctionsTab from './pages/project/FunctionsTab';
 import SecretsPage from './pages/project/SecretsPage';
 import RealtimePage from './pages/project/RealtimePage';
 import ApiDocsTab from './pages/project/ApiDocsTab';
+import ApiKeysPage from './pages/project/ApiKeysPage';
 import ProjectSettings from './pages/project/ProjectSettings';
 import WebhooksPage from './pages/project/WebhooksPage';
 import RpcPage from './pages/project/RpcPage';
@@ -82,6 +83,15 @@ export default function App() {
             case 'api':
               return (
                 <ApiDocsTab
+                  project={project}
+                  apiKey={apiKey}
+                  anonKey={anonKey}
+                  onKeysSaved={onKeysSaved}
+                />
+              );
+            case 'keys':
+              return (
+                <ApiKeysPage
                   project={project}
                   apiKey={apiKey}
                   anonKey={anonKey}

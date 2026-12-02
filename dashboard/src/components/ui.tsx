@@ -86,11 +86,153 @@ export function CopyButton({ text, label = 'Copy' }: { text: string; label?: str
   );
 }
 
-export function CodeBlock({ code, lang = '' }: { code: string; lang?: string }) {
+// --- Lightweight syntax highlighting (no new dependencies) -----------------
+// Regex-based tokeniser: each language has one combined pattern; the first
+// capture group that matched decides the token colour. Plain text between
+// matches keeps the default code colour.
+
+const SQL_KEYWORDS =
+  'SELECT|FROM|WHERE|AND|OR|NOT|NULL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|ADD|COLUMN|DROP|INDEX|ON|AS|ORDER|BY|DESC|ASC|LIMIT|OFFSET|JOIN|LEFT|RIGHT|INNER|OUTER|GROUP|HAVING|DISTINCT|PRIMARY|KEY|REFERENCES|DEFAULT|CHECK|UNIQUE|BEGIN|COMMIT|TRANSACTION|WITH|CASE|WHEN|THEN|ELSE|END|LIKE|IN|IS|BETWEEN|EXISTS|UNION|ALL|RETURNING|GRANT|REVOKE';
+
+interface HighlighterSpec {
+  pattern: RegExp;
+  classes: (string | null)[];
+}
+
+const HIGHLIGHTERS: Record<string, HighlighterSpec> = {
+  sql: {
+    pattern: new RegExp(
+      `(--[^\\n]*)|('(?:[^']|'')*')|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b(?:${SQL_KEYWORDS})\\b)`,
+      'gi',
+    ),
+    classes: ['text-zinc-500 italic', 'text-emerald-300', 'text-amber-300', 'text-violet-300'],
+  },
+  json: {
+    pattern: /("(?:[^"\\]|\\.)*")(?=\s*:)|("(?:[^"\\]|\\.)*")|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|(\b(?:true|false|null)\b)/g,
+    classes: ['text-sky-300', 'text-emerald-300', 'text-amber-300', 'text-orange-300'],
+  },
+  bash: {
+    pattern: /(#[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^']*)')|(https?:\/\/[^\s"'\\]+)|(<[^>\n]*>)|(--?[A-Za-z][\w-]*)|(\bcurl\b)/g,
+    classes: [
+      'text-zinc-500 italic',
+      'text-emerald-300',
+      'text-sky-300',
+      'text-amber-300',
+      'text-amber-300',
+      'text-teal-300',
+    ],
+  },
+  graphql: {
+    pattern: /(#[^\n]*)|("(?:[^"\\]|\\.)*")|(-?\b\d+(?:\.\d+)?\b)|(\b(?:query|mutation|fragment|on|true|false|null)\b)|([_A-Za-z][\w]*(?=\s*\())/g,
+    classes: ['text-zinc-500 italic', 'text-emerald-300', 'text-amber-300', 'text-violet-300', 'text-sky-300'],
+  },
+};
+
+function highlightLine(line: string, lang: string): ReactNode[] {
+  const spec = HIGHLIGHTERS[lang];
+  if (!spec || line === '') return [line];
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  let key = 0;
+  spec.pattern.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = spec.pattern.exec(line)) !== null) {
+    if (m.index > last) nodes.push(line.slice(last, m.index));
+    let cls: string | null = null;
+    for (let g = 1; g < m.length; g++) {
+      if (m[g] !== undefined) {
+        cls = spec.classes[g - 1];
+        break;
+      }
+    }
+    nodes.push(
+      <span key={key++} className={cls ?? undefined}>
+        {m[0]}
+      </span>,
+    );
+    last = m.index + m[0].length;
+    if (m[0].length === 0) spec.pattern.lastIndex++;
+  }
+  if (last < line.length) nodes.push(line.slice(last));
+  return nodes;
+}
+
+const LANG_LABELS: Record<string, string> = {
+  sql: 'SQL',
+  json: 'JSON',
+  bash: 'bash',
+  graphql: 'GraphQL',
+};
+
+export function CodeBlock({
+  code,
+  lang = '',
+  showLineNumbers = true,
+  title,
+}: {
+  code: string;
+  lang?: string;
+  showLineNumbers?: boolean;
+  title?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  // Drop a single trailing newline so it does not render as an empty line.
+  const lines = code.replace(/\n$/, '').split('\n');
+  const label = title ?? LANG_LABELS[lang] ?? (lang || 'code');
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      // Fallback for contexts without clipboard permission.
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        /* copy unavailable */
+      }
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
   return (
-    <pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-200">
-      <code data-lang={lang}>{code}</code>
-    </pre>
+    <div className="overflow-hidden rounded-lg border border-zinc-800 bg-[#0a0a0c]">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
+        <button
+          type="button"
+          onClick={copy}
+          className="rounded px-2 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <div className="max-h-[480px] overflow-auto">
+        <div className="flex min-w-max py-3">
+          {showLineNumbers && (
+            <div aria-hidden="true" className="select-none pr-3 pl-3 text-right text-zinc-600">
+              {lines.map((_, i) => (
+                <div key={i} className="font-mono text-xs leading-6">
+                  {i + 1}
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="min-w-0 flex-1 pr-4 font-mono text-xs leading-6 whitespace-pre text-zinc-200">
+            {lines.map((line, i) => (
+              <div key={i} className="whitespace-pre">
+                {line === '' ? '\u00a0' : highlightLine(line, lang)}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

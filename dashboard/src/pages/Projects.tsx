@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  API_URL,
   api,
   getProjectKeys,
   saveProjectKeys,
@@ -8,6 +9,12 @@ import {
 } from '../lib/api';
 import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, PageHeader, Spinner } from '../components/ui';
 import { navigate, projectUrl } from '../lib/router';
+
+/** Mask a secret Supabase-style: first 8 chars + '…' + last 4 chars. */
+function maskSecret(value: string): string {
+  if (value.length <= 12) return '•'.repeat(value.length);
+  return `${value.slice(0, 8)}…${value.slice(-4)}`;
+}
 
 export default function Projects() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -18,6 +25,7 @@ export default function Projects() {
   const [created, setCreated] = useState<ProjectCreated | null>(null);
   const [deletingRef, setDeletingRef] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [revealedAnon, setRevealedAnon] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -77,8 +85,70 @@ export default function Projects() {
         actions={<Button variant="secondary" onClick={load}>Refresh</Button>}
       />
 
-      <div className="mb-6 grid gap-6 lg:grid-cols-3">
-        <Card className="lg:col-span-1">
+      {created && (
+        <Card className="mb-6 border-emerald-800 bg-emerald-950/30">
+          <div className="flex items-start justify-between gap-2">
+            <h2 className="text-base font-semibold text-emerald-300">
+              Project created — save your service key now
+            </h2>
+            <Button variant="ghost" onClick={() => setCreated(null)}>
+              Dismiss
+            </Button>
+          </div>
+          <div className="mt-3 rounded-md border border-amber-900 bg-amber-950/50 px-3 py-2 text-xs leading-relaxed text-amber-300">
+            <strong>Service key (API key) — shown in full only this once.</strong> Copy it now
+            and store it somewhere safe. Once you leave this page it will only ever appear
+            masked on the project&apos;s API Keys page. The anon key below stays masked too —
+            reveal it when you need it.
+          </div>
+          <div className="mt-4 space-y-3 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-400">Project URL</span>
+              <span className="flex items-center gap-1">
+                <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">
+                  {`${API_URL || window.location.origin}/api/v1/${created.ref}`}
+                </code>
+                <CopyButton text={`${API_URL || window.location.origin}/api/v1/${created.ref}`} />
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-400">Ref</span>
+              <span className="flex items-center gap-1">
+                <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-100">{created.ref}</code>
+                <CopyButton text={created.ref} />
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-400">Service key (API key)</span>
+              <span className="flex items-center gap-1">
+                <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">{created.apiKey}</code>
+                <CopyButton text={created.apiKey} />
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-zinc-400">Anon key</span>
+              <span className="flex items-center gap-1">
+                <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">
+                  {revealedAnon ? created.anonKey : maskSecret(created.anonKey)}
+                </code>
+                <Button variant="ghost" onClick={() => setRevealedAnon((v) => !v)}>
+                  {revealedAnon ? 'Hide' : 'Reveal'}
+                </Button>
+                <CopyButton text={created.anonKey} />
+              </span>
+            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button onClick={() => navigate(projectUrl(created.ref))}>Buka proyek</Button>
+            <Button variant="secondary" onClick={() => navigate(projectUrl(created.ref, 'keys'))}>
+              Lihat semua key
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      <div className="mb-6 max-w-md">
+        <Card>
           <h2 className="mb-3 text-sm font-semibold text-zinc-100">Create project</h2>
           <form onSubmit={create} className="space-y-3">
             <Input
@@ -92,44 +162,12 @@ export default function Projects() {
             </Button>
           </form>
           <p className="mt-3 text-xs leading-relaxed text-zinc-500">
-            The API key and anon key are returned only once by POST /projects. This dashboard saves
-            them in your browser (localStorage) so the Tables, Storage and Functions tabs can use
-            them. Copy them now if you need them elsewhere.
+            The service key is shown in full only once, right after creation. This dashboard
+            saves both keys in your browser (localStorage) so the Tables, Storage and Functions
+            tabs can use them — you can view them again (masked) any time on the project&apos;s
+            API Keys page.
           </p>
         </Card>
-
-        {created && (
-          <Card className="border-emerald-800 bg-emerald-950/30 lg:col-span-2">
-            <h2 className="mb-2 text-sm font-semibold text-emerald-300">
-              Project created — save these keys now, they are shown only once
-            </h2>
-            <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400">Ref</span>
-                <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-100">{created.ref}</code>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400">API key</span>
-                <span className="flex items-center gap-1">
-                  <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">{created.apiKey}</code>
-                  <CopyButton text={created.apiKey} />
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400">Anon key</span>
-                <span className="flex items-center gap-1">
-                  <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">{created.anonKey}</code>
-                  <CopyButton text={created.anonKey} />
-                </span>
-              </div>
-            </div>
-            <div className="mt-3">
-              <Button variant="secondary" onClick={() => navigate(projectUrl(created.ref))}>
-                Open project
-              </Button>
-            </div>
-          </Card>
-        )}
       </div>
 
       <ErrorBox error={error} />
@@ -189,8 +227,8 @@ export default function Projects() {
                 </div>
                 {!keys && (
                   <p className="mt-3 text-xs text-zinc-500">
-                    The API key is only returned at creation (SPEC). If it was created elsewhere,
-                    open the project and paste the key in the API Docs tab.
+                    No key saved in this browser. Open the project — the API Keys page fetches
+                    the keys from the server, or paste them in Project Settings.
                   </p>
                 )}
               </Card>

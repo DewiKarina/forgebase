@@ -13,3 +13,39 @@ body {
 input, select, textarea {
   color-scheme: dark;
 }
+
+/* --- Sidebar (layout.tsx) --- */
+
+/* Grup nav yang bisa dilipat: transisi buka/tutup yang halus. */
+.sidebar-group {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 200ms ease,
+    opacity 200ms ease;
+}
+.sidebar-group-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.sidebar-group > ul {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Scrollbar sidebar yang tipis dan menyatu dengan tema gelap. */
+.sidebar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #3f3f46 transparent;
+}
+.sidebar-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background-color: #3f3f46;
+  border-radius: 9999px;
+}
+.sidebar-scroll::-webkit-scrollbar-track {
+  background-color: transparent;
+}
