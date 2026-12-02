@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, API_URL } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, Input, Select, Spinner, labelCls } from '../../components/ui';
 
 interface EndUserRow {
   id: string;
@@ -493,11 +493,12 @@ curl -X POST -H "Authorization: Bearer <USER_JWT>" -H "Content-Type: application
               </div>
               <div>
                 <label className={labelCls} htmlFor="manage-metadata">Metadata (JSON object, merged)</label>
-                <Textarea
+                <CodeEditor
                   id="manage-metadata"
                   rows={4}
+                  lang="json"
                   value={metadataText}
-                  onChange={(e) => setMetadataText(e.target.value)}
+                  onChange={setMetadataText}
                 />
               </div>
               <ErrorBox error={manageError} />
@@ -542,7 +543,7 @@ curl -X POST -H "Authorization: Bearer <USER_JWT>" -H "Content-Type: application
             </div>
             <div>
               <label className={labelCls} htmlFor="tpl-body">Body</label>
-              <Textarea id="tpl-body" rows={6} value={tplBody} onChange={(e) => setTplBody(e.target.value)} />
+              <CodeEditor id="tpl-body" rows={6} lang="html" value={tplBody} onChange={setTplBody} />
             </div>
             <div className="flex gap-2">
               <Button type="submit" disabled={tplSaving}>

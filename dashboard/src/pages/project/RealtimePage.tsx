@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, API_URL, type TableDef } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Select, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, Input, Select, labelCls } from '../../components/ui';
 import type { ProjectPageProps } from './ProjectLayout';
 
 interface ChangeEvent {
@@ -300,7 +300,7 @@ export default function RealtimePage({ project, apiKey }: ProjectPageProps) {
             </div>
             <div>
               <label className={labelCls} htmlFor="rt-bc-payload">Broadcast payload (JSON)</label>
-              <Textarea id="rt-bc-payload" rows={3} value={bcPayload} onChange={(e) => setBcPayload(e.target.value)} spellCheck={false} />
+              <CodeEditor id="rt-bc-payload" rows={3} lang="json" value={bcPayload} onChange={setBcPayload} />
             </div>
             <Button variant="secondary" onClick={sendBroadcast} disabled={!joinedChannel}>
               Send broadcast
@@ -330,7 +330,7 @@ export default function RealtimePage({ project, apiKey }: ProjectPageProps) {
           <div className="space-y-3">
             <div>
               <label className={labelCls} htmlFor="rt-track">My presence state (JSON)</label>
-              <Textarea id="rt-track" rows={3} value={trackState} onChange={(e) => setTrackState(e.target.value)} spellCheck={false} />
+              <CodeEditor id="rt-track" rows={3} lang="json" value={trackState} onChange={setTrackState} />
             </div>
             <Button variant="secondary" onClick={trackPresence} disabled={!joinedChannel}>
               Track my presence

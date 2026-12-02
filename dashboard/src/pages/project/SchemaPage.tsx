@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, labelCls } from '../../components/ui';
 
 export default function SchemaPage({ ref }: { ref: string }) {
   const [exporting, setExporting] = useState(false);
@@ -87,7 +87,7 @@ export default function SchemaPage({ ref }: { ref: string }) {
         <form onSubmit={apply} className="space-y-3">
           <div>
             <label className={labelCls} htmlFor="schema-sql">Migration SQL</label>
-            <Textarea id="schema-sql" rows={8} className="resize-y" value={sql} onChange={(e) => setSql(e.target.value)} spellCheck={false} />
+            <CodeEditor id="schema-sql" rows={8} lang="sql" value={sql} onChange={setSql} />
           </div>
           <ErrorBox error={applyError} />
           <Button type="submit" disabled={applying || !sql.trim()}>

@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes } from 'react';
+import { useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 // Small shared UI primitives — dark-neutral professional styling.
 
@@ -92,7 +92,7 @@ export function CopyButton({ text, label = 'Copy' }: { text: string; label?: str
 // matches keeps the default code colour.
 
 const SQL_KEYWORDS =
-  'SELECT|FROM|WHERE|AND|OR|NOT|NULL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|ADD|COLUMN|DROP|INDEX|ON|AS|ORDER|BY|DESC|ASC|LIMIT|OFFSET|JOIN|LEFT|RIGHT|INNER|OUTER|GROUP|HAVING|DISTINCT|PRIMARY|KEY|REFERENCES|DEFAULT|CHECK|UNIQUE|BEGIN|COMMIT|TRANSACTION|WITH|CASE|WHEN|THEN|ELSE|END|LIKE|IN|IS|BETWEEN|EXISTS|UNION|ALL|RETURNING|GRANT|REVOKE';
+  'SELECT|FROM|WHERE|AND|OR|NOT|NULL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|ADD|COLUMN|DROP|INDEX|ON|AS|ORDER|BY|DESC|ASC|LIMIT|OFFSET|JOIN|LEFT|RIGHT|INNER|OUTER|GROUP|HAVING|DISTINCT|PRIMARY|KEY|REFERENCES|DEFAULT|CHECK|UNIQUE|BEGIN|COMMIT|TRANSACTION|WITH|CASE|WHEN|THEN|ELSE|END|LIKE|IN|IS|BETWEEN|EXISTS|UNION|ALL|RETURNING|GRANT|REVOKE|DECLARE|FUNCTION|LANGUAGE|RETURNS|RETURN|PERFORM|RAISE|LOOP|EXCEPTION|TRIGGER|VIEW|SEQUENCE|SCHEMA|EXTENSION|POLICY|ROLE|OWNER|IF|ELSIF';
 
 interface HighlighterSpec {
   pattern: RegExp;
@@ -125,6 +125,19 @@ const HIGHLIGHTERS: Record<string, HighlighterSpec> = {
   graphql: {
     pattern: /(#[^\n]*)|("(?:[^"\\]|\\.)*")|(-?\b\d+(?:\.\d+)?\b)|(\b(?:query|mutation|fragment|on|true|false|null)\b)|([_A-Za-z][\w]*(?=\s*\())/g,
     classes: ['text-zinc-500 italic', 'text-emerald-300', 'text-amber-300', 'text-violet-300', 'text-sky-300'],
+  },
+  javascript: {
+    pattern: new RegExp(
+      `(\\/\\/[^\\n]*)|("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|` +
+        '`(?:[^`\\\\]|\\\\.)*`' +
+        `)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b(?:const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|new|typeof|instanceof|in|of|try|catch|finally|throw|class|extends|super|this|import|from|export|default|async|await|null|undefined|true|false|void|delete)\\b)|([_A-Za-z][\\w]*(?=\\s*\\())`,
+      'g',
+    ),
+    classes: ['text-zinc-500 italic', 'text-emerald-300', 'text-amber-300', 'text-violet-300', 'text-sky-300'],
+  },
+  html: {
+    pattern: /(<!--[^>]*-->)|(<\/?[A-Za-z][\w-]*)|("(?:[^"\\]|\\.)*"|'(?:[^']*)')|(\{\{[^}]*\}\})|([\w-]+)(?=\s*=)/g,
+    classes: ['text-zinc-500 italic', 'text-sky-300', 'text-emerald-300', 'text-amber-300', 'text-violet-300'],
   },
 };
 
@@ -162,6 +175,9 @@ const LANG_LABELS: Record<string, string> = {
   json: 'JSON',
   bash: 'bash',
   graphql: 'GraphQL',
+  javascript: 'JavaScript',
+  html: 'HTML',
+  text: 'text',
 };
 
 export function CodeBlock({
@@ -229,6 +245,129 @@ export function CodeBlock({
                 {line === '' ? '\u00a0' : highlightLine(line, lang)}
               </div>
             ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function looksLikeJson(value: string): boolean {
+  const v = value.trimStart();
+  return v.startsWith('{') || v.startsWith('[');
+}
+
+// --- Code editor: transparent textarea over a highlighted <pre> -------------
+// Overlay technique, no new dependencies. The <pre> underneath renders the
+// highlighted code with highlightLine (same font metrics as the textarea);
+// the textarea on top has transparent text and a visible caret, so typing,
+// paste, selection and undo behave like a normal textarea while the user
+// sees coloured code. Both live inside one scroll container, so no scroll
+// syncing is needed. Tab inserts two spaces instead of moving focus.
+
+const CODE_LINE_HEIGHT = 24; // text-xs leading-6
+
+export function CodeEditor({
+  id,
+  value,
+  onChange,
+  lang = 'text',
+  rows = 6,
+  placeholder,
+  className = '',
+  disabled,
+}: {
+  id?: string;
+  value: string;
+  onChange: (value: string) => void;
+  lang?: string;
+  rows?: number;
+  placeholder?: string;
+  className?: string;
+  disabled?: boolean;
+}) {
+  const lines = value.split('\n');
+  const label = LANG_LABELS[lang] ?? (lang || 'code');
+  const height = rows * CODE_LINE_HEIGHT + 24; // + py-3 top/bottom padding
+
+  function handleTab(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    const ta = e.currentTarget;
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? 0;
+    onChange(value.slice(0, start) + '  ' + value.slice(end));
+    // Restore the caret after React re-renders with the new value.
+    requestAnimationFrame(() => {
+      ta.selectionStart = ta.selectionEnd = start + 2;
+    });
+  }
+
+  // The textarea must never scroll on its own: its text would slide out of
+  // alignment with the <pre> underneath. Hand any scroll it tries to do to
+  // the shared scroll container instead, then reset it.
+  function handleTextareaScroll(e: React.UIEvent<HTMLTextAreaElement>) {
+    const ta = e.currentTarget;
+    if (ta.scrollLeft === 0 && ta.scrollTop === 0) return;
+    const scroller = ta.closest('[data-code-scroll]') as HTMLElement | null;
+    if (scroller) {
+      scroller.scrollLeft += ta.scrollLeft;
+      scroller.scrollTop += ta.scrollTop;
+    }
+    ta.scrollLeft = 0;
+    ta.scrollTop = 0;
+  }
+
+  return (
+    <div
+      className={`overflow-hidden rounded-md border border-zinc-700 bg-[#0a0a0c] focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500 ${className}`}
+    >
+      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
+        <span className="text-[11px] text-zinc-600">
+          {lines.length} {lines.length === 1 ? 'line' : 'lines'}
+        </span>
+      </div>
+      <div data-code-scroll className="overflow-auto" style={{ height }}>
+        <div className="flex min-h-full w-max min-w-full">
+          <div
+            aria-hidden="true"
+            className="sticky left-0 z-10 select-none bg-[#0a0a0c] py-3 pr-3 pl-3 text-right text-zinc-600"
+          >
+            {lines.map((_, i) => (
+              <div key={i} className="font-mono text-xs leading-6">
+                {i + 1}
+              </div>
+            ))}
+          </div>
+          <div className="relative min-w-0 flex-1">
+            <pre
+              aria-hidden="true"
+              className="py-3 pr-4 font-mono text-xs leading-6 whitespace-pre text-zinc-200"
+              style={{ tabSize: 2 }}
+            >
+              {lines.map((line, i) => (
+                <div key={i} className="whitespace-pre">
+                  {line === '' ? '\u00a0' : highlightLine(line, lang)}
+                </div>
+              ))}
+            </pre>
+            <textarea
+              id={id}
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              onKeyDown={handleTab}
+              onScroll={handleTextareaScroll}
+              rows={rows}
+              wrap="off"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder={placeholder}
+              disabled={disabled}
+              className="absolute inset-0 h-full w-full resize-none overflow-hidden bg-transparent py-3 pr-4 font-mono text-xs leading-6 whitespace-pre text-transparent caret-white outline-none placeholder:text-zinc-500 selection:bg-emerald-500/30"
+              style={{ tabSize: 2 }}
+            />
           </div>
         </div>
       </div>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, COLUMN_TYPES, type TableColumn, type TableDef, type RowsResponse } from '../../lib/api';
-import { Button, Card, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeEditor, ErrorBox, Input, Select, Spinner, labelCls, looksLikeJson } from '../../components/ui';
 
 const EMPTY_COL: TableColumn = { name: '', type: 'text', nullable: true };
 
@@ -1337,14 +1337,15 @@ export default function TablesTab({ ref, apiKey }: { ref: string; apiKey: string
                         <option value="false">false</option>
                       </Select>
                     ) : col.type === 'text' || col.type === 'jsonb' ? (
-                      // Long values need room: a resizable textarea instead of
-                      // a single-line input, so 100 KB text / JSON fits.
-                      <Textarea
+                      // Long values need room: a code editor instead of a
+                      // single-line input, so 100 KB text / JSON fits. JSON
+                      // values get JSON highlighting, plain text stays plain.
+                      <CodeEditor
                         id={`row-${col.name}`}
                         rows={3}
-                        className="resize-y"
+                        lang={looksLikeJson(rowValues[col.name] ?? '') ? 'json' : 'text'}
                         value={rowValues[col.name] ?? ''}
-                        onChange={(e) => setRowValues({ ...rowValues, [col.name]: e.target.value })}
+                        onChange={(v) => setRowValues({ ...rowValues, [col.name]: v })}
                         placeholder={col.type === 'jsonb' ? '{"key": "value"}' : ''}
                       />
                     ) : (

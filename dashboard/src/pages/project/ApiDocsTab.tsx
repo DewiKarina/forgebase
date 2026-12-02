@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { API_URL, api, getConsoleToken, saveProjectKeys, type Project } from '../../lib/api';
-import { Button, Card, CodeBlock, CopyButton, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, CopyButton, ErrorBox, Input, Select, Spinner, labelCls } from '../../components/ui';
 
 // 8.4 Try-it-out: a small catalog of the documented endpoints. Every
 // "Send" below issues a REAL request to the live backend with the real
@@ -317,7 +317,7 @@ curl -X POST -H "Content-Type: application/json" \\
           {tryEndpoint.method === 'POST' && (
             <div>
               <label className={labelCls} htmlFor="try-body">{tryEndpoint.bodyLabel ?? 'Body (JSON)'}</label>
-              <Textarea id="try-body" rows={4} value={tryBody} onChange={(e) => setTryBody(e.target.value)} />
+              <CodeEditor id="try-body" rows={4} lang="json" value={tryBody} onChange={setTryBody} />
             </div>
           )}
           <ErrorBox error={tryError} />

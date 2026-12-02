@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
 
 interface SqlResult {
   columns: string[];
@@ -164,7 +164,7 @@ export default function SqlTab({ ref }: { ref: string }) {
         <form onSubmit={run} className="space-y-3">
           <div>
             <label className={labelCls} htmlFor="sql-query">SQL</label>
-            <Textarea id="sql-query" rows={12} className="resize-y" value={sql} onChange={(e) => setSql(e.target.value)} spellCheck={false} />
+            <CodeEditor id="sql-query" rows={12} lang="sql" value={sql} onChange={setSql} />
           </div>
           <label className="flex items-center gap-2 text-sm text-zinc-300">
             <input type="checkbox" checked={allowWrite} onChange={(e) => setAllowWrite(e.target.checked)} />

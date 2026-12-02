@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Select, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, Input, Select, Spinner, labelCls } from '../../components/ui';
 
 interface RpcFunction {
   name: string;
@@ -148,11 +148,11 @@ export default function RpcPage({ ref, apiKey }: { ref: string; apiKey: string |
           </div>
           <div>
             <label className={labelCls} htmlFor="rpc-args">Arguments (one per line: name type)</label>
-            <Textarea id="rpc-args" rows={3} value={argsText} onChange={(e) => setArgsText(e.target.value)} spellCheck={false} />
+            <CodeEditor id="rpc-args" rows={3} lang="text" value={argsText} onChange={setArgsText} />
           </div>
           <div>
             <label className={labelCls} htmlFor="rpc-body">Body</label>
-            <Textarea id="rpc-body" rows={6} className="resize-y" value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} />
+            <CodeEditor id="rpc-body" rows={6} lang="sql" value={body} onChange={setBody} />
           </div>
           <ErrorBox error={createError} />
           <Button type="submit" disabled={creating || !name.trim() || !body.trim()}>

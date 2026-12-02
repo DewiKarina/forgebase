@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, API_URL, type Bucket, type SignedUrl, type StorageFile, type StoragePolicy } from '../../lib/api';
-import { Button, Card, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
 
 const CHUNKED_THRESHOLD = 1024 * 1024; // files over 1 MB upload via the resumable chunked path
 const CHUNK_SIZE = 1024 * 1024; // 1 MB chunks
@@ -361,9 +361,9 @@ export default function StorageTab({ ref, apiKey }: { ref: string; apiKey: strin
                 upload.
               </p>
               {uploadResult !== null && (
-                <pre className="mt-3 overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-200">
-                  {JSON.stringify(uploadResult, null, 2)}
-                </pre>
+                <div className="mt-3">
+                  <CodeBlock code={JSON.stringify(uploadResult, null, 2)} lang="json" title="Upload result" />
+                </div>
               )}
             </Card>
 

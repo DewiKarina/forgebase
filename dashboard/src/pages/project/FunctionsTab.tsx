@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, API_URL } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Input, Spinner, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, Input, Spinner, labelCls } from '../../components/ui';
 
 const HELLO_WORLD = `// Hello-world edge function.
 // The code runs as a function body in the vm sandbox (30s timeout).
@@ -305,7 +305,7 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
             </div>
             <div>
               <label className={labelCls} htmlFor="fn-code">Code</label>
-              <Textarea id="fn-code" rows={24} className="resize-y" value={code} onChange={(e) => setCode(e.target.value)} spellCheck={false} />
+              <CodeEditor id="fn-code" rows={24} lang="javascript" value={code} onChange={setCode} />
             </div>
             <div className="flex flex-wrap gap-2">
               <Button type="submit" disabled={deploying || !slug.trim() || !code.trim()}>
@@ -377,7 +377,7 @@ export default function FunctionsTab({ ref, apiKey }: { ref: string; apiKey: str
             </div>
             <div>
               <label className={labelCls} htmlFor="invoke-input">JSON input</label>
-              <Textarea id="invoke-input" rows={4} value={invokeInput} onChange={(e) => setInvokeInput(e.target.value)} spellCheck={false} />
+              <CodeEditor id="invoke-input" rows={4} lang="json" value={invokeInput} onChange={setInvokeInput} />
             </div>
             <Button type="submit" disabled={invoking || !apiKey || !invokeSlug.trim()}>
               {invoking ? 'Invoking…' : 'Invoke'}

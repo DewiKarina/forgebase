@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../../lib/api';
-import { Button, Card, CodeBlock, ErrorBox, Textarea, labelCls } from '../../components/ui';
+import { Button, Card, CodeBlock, CodeEditor, ErrorBox, labelCls } from '../../components/ui';
 
 const EXAMPLE = `{
   todos(limit: 5) {
@@ -57,7 +57,7 @@ export default function GraphqlPage({ ref, apiKey }: { ref: string; apiKey: stri
         <form onSubmit={run} className="space-y-3">
           <div>
             <label className={labelCls} htmlFor="gql-query">Query</label>
-            <Textarea id="gql-query" rows={12} className="resize-y" value={query} onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+            <CodeEditor id="gql-query" rows={12} lang="graphql" value={query} onChange={setQuery} />
           </div>
           <div className="flex gap-2">
             <Button type="submit" disabled={running || !query.trim()}>
