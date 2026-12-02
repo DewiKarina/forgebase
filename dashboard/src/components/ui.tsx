@@ -150,7 +150,31 @@ function highlightLine(line: string, lang: string): ReactNode[] {
   spec.pattern.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = spec.pattern.exec(line)) !== null) {
-    if (m.index > last) nodes.push(line.slice(last, m.index));
+    // SEMUA anak harus punya key unik yang tidak bertabrakan: segmen teks
+    // polos DIBUNGKUS <span key={`t${key}`}> dan token highlight
+    // <span key={`s${key}`}>.
+    //
+    // AKAR MASALAH crash "Failed to execute 'removeChild' on 'Node'"
+    // (ErrorBoundary di HP user, 2026-12-02 23:14 WIB): sebelumnya segmen
+    // teks polos dikembalikan sebagai string TANPA key, sementara span
+    // highlight memakai key={0,1,2,...} yang dihitung ulang per baris.
+    // Di rekonsiliasi array React 19, string tanpa key dicocokkan lewat
+    // INDEX, span lewat KEY — begitu satu baris diawali teks polos lalu
+    // token highlight (mis. "  SELECT": teks di indeks 0 + span key=0),
+    // key 0 dan indeks 0 BERTABRAKAN di mapRemainingChildren: satu fiber
+    // menimpa yang lain di map, React kehilangan jejak satu node DOM di
+    // dalam <div> baris, dan commit berikutnya memanggil removeChild
+    // pada node yang sudah bukan anak dari parent-nya → render throw →
+    // seluruh aplikasi unmount (layar hitam) / ErrorBoundary. Pemicunya
+    // tepat saat bentuk token satu baris berubah — mis. ketikan huruf
+    // pertama yang mengubah "sel" (teks polos) menjadi "select"
+    // (keyword), atau spasi di awal baris ditambah/dihapus — persis
+    // gejala "sesudah 1 huruf teks jadi gelap" lalu crash. Dengan semua
+    // anak ber-key string ber-prefix tipe, tabrakan itu mustahil.
+    if (m.index > last) {
+      nodes.push(<span key={`t${key}`}>{line.slice(last, m.index)}</span>);
+    }
+    key++;
     let cls: string | null = null;
     for (let g = 1; g < m.length; g++) {
       if (m[g] !== undefined) {
@@ -159,14 +183,15 @@ function highlightLine(line: string, lang: string): ReactNode[] {
       }
     }
     nodes.push(
-      <span key={key++} className={cls ?? undefined}>
+      <span key={`s${key}`} className={cls ?? undefined}>
         {m[0]}
       </span>,
     );
+    key++;
     last = m.index + m[0].length;
     if (m[0].length === 0) spec.pattern.lastIndex++;
   }
-  if (last < line.length) nodes.push(line.slice(last));
+  if (last < line.length) nodes.push(<span key={`t${key}`}>{line.slice(last)}</span>);
   return nodes;
 }
 
@@ -217,7 +242,15 @@ export function CodeBlock({
   }
 
   return (
-    <div className="overflow-hidden rounded-lg border border-zinc-800 bg-[#0a0a0c]">
+    // translate="no" + notranslate: jangan biarkan Chrome Translate
+    // memutasi subtree <pre> highlight milik React — mutasi DOM eksternal
+    // di dalam <pre> adalah pemicu crash "Failed to execute 'removeChild'
+    // on 'Node'" yang terbukti di ronde 4 (REPRO S11D/S11C). Lihat juga
+    // index.html (seluruh dashboard) — ini lapis pertahanan per-komponen.
+    <div
+      translate="no"
+      className="notranslate overflow-hidden rounded-lg border border-zinc-800 bg-[#0a0a0c]"
+    >
       <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
         <button
@@ -257,20 +290,30 @@ export function looksLikeJson(value: string): boolean {
   return v.startsWith('{') || v.startsWith('[');
 }
 
-// --- Code editor: transparent textarea over a highlighted <pre> -------------
-// Overlay technique, no new dependencies. The <pre> underneath renders the
-// highlighted code with highlightLine (same font metrics as the textarea);
-// the textarea on top has transparent text and a visible caret, so typing,
-// paste, selection and undo behave like a normal textarea while the user
-// sees coloured code.
+// --- Code editor: textarea terlihat + pratinjau highlight terpisah ---------
+// DESAIN LAMA (dihapus ronde 4): textarea TRANSPARAN yang ditumpuk di atas
+// <pre> highlight yang dikelola React, disinkronkan lewat transform via ref
+// + setState di dalam scroll handler (auto-alih ke "Teks biasa").
+// Desain itu yang menabrak crash "Failed to execute 'removeChild' on 'Node'"
+// di HP user (ErrorBoundary, 2026-12-02 23:14 WIB) — lihat komentar di
+// highlightLine: anak campuran keyed/unkeyed di dalam <pre>, digabung
+// setState di tengah burst scroll keyboard virtual, membuat rekonsiliasi
+// React kehilangan jejak node DOM di dalam <pre>.
 //
-// Scrolling (pola standar, tidak melawan browser): the textarea IS the
-// scroller (overflow-auto). Its scroll handler only READS scrollLeft /
-// scrollTop and shifts the <pre> behind it with a CSS transform, and shifts
-// the line-number gutter (a plain flex column OUTSIDE the scroller) with
-// translateY. Nothing ever writes scrollTop/scrollLeft inside a scroll
-// handler, so the browser can never fight back into a runaway loop.
-// Tab inserts two spaces instead of moving focus.
+// DESAIN BARU (aman): tidak ada lagi textarea transparan di atas <pre>.
+//   - Mode Edit (default): SATU <textarea> BIASA yang terlihat
+//     (text-zinc-200 — teks selalu terang, tidak bergantung pada <pre>),
+//     dengan gutter nomor baris di luar scroller. Scroll handler HANYA
+//     menulis style.transform pada gutter (style saja, bukan struktur
+//     DOM) dan TIDAK PERNAH memanggil setState — jadi tidak ada yang
+//     bisa balapan dengan render ketikan.
+//   - Mode Highlight: pratinjau read-only (gutter + <pre> highlight dalam
+//     SATU scroll container, pola yang sama dengan CodeBlock) — tidak ada
+//     sinkronisasi, tidak ada transform, tidak ada textarea di atasnya.
+//     Highlight tetap memakai highlightLine (key sudah diperbaiki).
+//   - Toggle "Highlight"/"Edit" di header beralih antar mode; nilai dan
+//     posisi kursor tidak hilang karena value tetap dipegang parent.
+// Tab tetap menyisipkan dua spasi, bukan pindah fokus.
 
 const CODE_LINE_HEIGHT = 24; // leading-6 — 24px per baris, cocok untuk text 16px (mobile) maupun text-xs (desktop)
 
@@ -300,8 +343,7 @@ export function CodeEditor({
   const lines = value.split('\n');
   const label = LANG_LABELS[lang] ?? (lang || 'code');
   const height = rows * CODE_LINE_HEIGHT + 24; // + py-3 top/bottom padding
-  const [plainMode, setPlainMode] = useState(false);
-  const preRef = useRef<HTMLPreElement | null>(null);
+  const [previewMode, setPreviewMode] = useState(false);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
   function handleTab(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
@@ -317,32 +359,26 @@ export function CodeEditor({
     });
   }
 
-  // Sinkronisasi scroll: textarea adalah scroller-nya sendiri. Handler ini
-  // HANYA membaca offset lalu menggeser <pre> dan gutter dengan transform —
-  // tidak pernah menulis scrollTop/scrollLeft, jadi tidak ada loop.
+  // Sinkronisasi scroll gutter: HANYA menulis style.transform (bukan
+  // struktur DOM) dan TIDAK PERNAH setState — aman dipanggil di tengah
+  // burst scroll keyboard virtual sekalipun.
   function handleScroll(e: React.UIEvent<HTMLTextAreaElement>) {
     const ta = e.currentTarget;
-    const { scrollLeft, scrollTop } = ta;
-    if (preRef.current) {
-      preRef.current.style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
-    }
     if (gutterRef.current) {
-      gutterRef.current.style.transform = `translateY(${-scrollTop}px)`;
-    }
-    // Deteksi otomatis ketidaksejajaran: kalau tinggi konten <pre> dan
-    // textarea selisih lebih dari satu baris, metrik font tidak cocok —
-    // alihkan ke mode teks biasa supaya kode tetap terbaca.
-    if (!plainMode && preRef.current) {
-      const preHeight = Math.max(preRef.current.scrollHeight, ta.clientHeight);
-      if (Math.abs(preHeight - ta.scrollHeight) > CODE_LINE_HEIGHT) {
-        setPlainMode(true);
-      }
+      gutterRef.current.style.transform = `translateY(${-ta.scrollTop}px)`;
     }
   }
 
   return (
+    // translate="no" + notranslate: jangan biarkan Chrome Translate
+    // memutasi DOM di dalam editor — textarea tidak punya anak DOM sehingga
+    // aman, tapi gutter + <pre> pratinjau highlight dikelola React; mutasi
+    // eksternal di sana adalah pemicu crash "Failed to execute 'removeChild'
+    // on 'Node'" yang terbukti di ronde 4 (REPRO S11D/S11C). Lihat juga
+    // index.html (seluruh dashboard) — ini lapis pertahanan per-komponen.
     <div
-      className={`overflow-hidden rounded-md border border-zinc-700 bg-[#0a0a0c] focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500 ${className}`}
+      translate="no"
+      className={`notranslate overflow-hidden rounded-md border border-zinc-700 bg-[#0a0a0c] focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500 ${className}`}
     >
       <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
@@ -352,64 +388,75 @@ export function CodeEditor({
           </span>
           <button
             type="button"
-            onClick={() => setPlainMode((p) => !p)}
+            onClick={() => setPreviewMode((p) => !p)}
             className="rounded px-2 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title={plainMode ? 'Tampilkan highlight syntax' : 'Tampilkan sebagai teks biasa'}
+            title={previewMode ? 'Kembali mengedit' : 'Lihat highlight syntax (read-only)'}
           >
-            {plainMode ? 'Highlight' : 'Teks biasa'}
+            {previewMode ? 'Edit' : 'Highlight'}
           </button>
         </span>
       </div>
-      <div className="flex" style={{ height }}>
-        {/* Gutter: kolom flex biasa DI LUAR scroller — tidak pernah menutupi
-            teks saat scroll horizontal. Lebar berbasis ch supaya tidak
-            bergeser saat nomor baris jadi 2 digit; sinkron vertikal via
-            translateY(-scrollTop) dari handleScroll. */}
-        <div
-          aria-hidden="true"
-          className="shrink-0 select-none overflow-hidden bg-[#0a0a0c] py-3 text-right text-zinc-600"
-        >
-          <div ref={gutterRef} className={`min-w-[3ch] pr-3 pl-3 will-change-transform ${CODE_FONT_CLS}`}>
-            {lines.map((_, i) => (
-              <div key={i}>{i + 1}</div>
-            ))}
+      {previewMode ? (
+        // Pratinjau read-only: gutter + <pre> dalam SATU scroll container
+        // (pola CodeBlock) — tanpa sinkronisasi apa pun.
+        <div className="overflow-auto" style={{ height }}>
+          <div className="flex min-w-max py-3">
+            <div
+              aria-hidden="true"
+              className="sticky left-0 z-10 min-w-[3ch] shrink-0 select-none bg-[#0a0a0c] pr-3 pl-3 text-right text-zinc-600"
+            >
+              {lines.map((_, i) => (
+                <div key={i} className={CODE_FONT_CLS}>
+                  {i + 1}
+                </div>
+              ))}
+            </div>
+            <pre
+              aria-hidden="true"
+              className={`min-w-0 flex-1 pr-4 font-mono text-xs leading-6 whitespace-pre text-zinc-200 ${CODE_FONT_CLS}`}
+              style={{ tabSize: 2 }}
+            >
+              {lines.map((line, i) => (
+                <div key={i} className="whitespace-pre">
+                  {line === '' ? '\u00a0' : highlightLine(line, lang)}
+                </div>
+              ))}
+            </pre>
           </div>
         </div>
-        <div className="relative min-w-0 flex-1 overflow-hidden">
-          <pre
-            ref={preRef}
+      ) : (
+        // Mode edit: textarea BIASA yang terlihat + gutter di luar scroller.
+        <div className="flex" style={{ height }}>
+          <div
             aria-hidden="true"
-            className={`absolute top-0 left-0 min-h-full w-max min-w-full py-3 pr-4 pl-3 whitespace-pre text-zinc-200 will-change-transform ${CODE_FONT_CLS} ${
-              plainMode ? 'hidden' : ''
-            }`}
-            style={{ tabSize: 2 }}
+            className="shrink-0 select-none overflow-hidden bg-[#0a0a0c] py-3 text-right text-zinc-600"
           >
-            {lines.map((line, i) => (
-              <div key={i} className="whitespace-pre">
-                {line === '' ? '\u00a0' : highlightLine(line, lang)}
-              </div>
-            ))}
-          </pre>
-          <textarea
-            id={id}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onKeyDown={handleTab}
-            onScroll={handleScroll}
-            rows={rows}
-            wrap="off"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            placeholder={placeholder}
-            disabled={disabled}
-            className={`absolute inset-0 h-full w-full resize-none overflow-auto bg-transparent py-3 pr-4 pl-3 whitespace-pre caret-white outline-none placeholder:text-zinc-500 selection:bg-emerald-500/30 ${CODE_FONT_CLS} ${
-              plainMode ? 'text-zinc-200' : 'text-transparent'
-            }`}
-            style={{ tabSize: 2 }}
-          />
+            <div ref={gutterRef} className={`min-w-[3ch] pr-3 pl-3 will-change-transform ${CODE_FONT_CLS}`}>
+              {lines.map((_, i) => (
+                <div key={i}>{i + 1}</div>
+              ))}
+            </div>
+          </div>
+          <div className="relative min-w-0 flex-1 overflow-hidden">
+            <textarea
+              id={id}
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              onKeyDown={handleTab}
+              onScroll={handleScroll}
+              rows={rows}
+              wrap="off"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder={placeholder}
+              disabled={disabled}
+              className={`absolute inset-0 h-full w-full resize-none overflow-auto bg-transparent py-3 pr-4 pl-3 whitespace-pre text-zinc-200 caret-white outline-none placeholder:text-zinc-500 selection:bg-emerald-500/30 ${CODE_FONT_CLS}`}
+              style={{ tabSize: 2 }}
+            />
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

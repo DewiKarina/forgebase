@@ -1,23 +1,37 @@
 #!/usr/bin/env node
 /**
- * Regresi otomatis CodeEditor (Tim ForgeBase Konsol, ronde 3).
+ * Regresi otomatis CodeEditor (Tim ForgeBase Konsol, ronde 4).
+ *
+ * Desain baru: textarea BIASA yang terlihat (mode Edit) + pratinjau
+ * highlight read-only terpisah (mode Highlight). TIDAK ADA lagi textarea
+ * transparan di atas <pre> — jadi tidak ada lagi transform <pre> / auto
+ * "Teks biasa" yang diuji ronde 3.
  *
  * Menjalankan Vite dev server (port acak, BUKAN :3000) + Chrome headless
  * via CDP, lalu mengetik nyata per-keystroke (Input.dispatchKeyEvent) di
  * emulasi mobile 390x844 dan desktop 1440x900, Enter sampai 10+ baris.
  *
- * Assert per skenario:
+ * Skenario probe (mobile): mengetik "select" huruf demi huruf (jalur
+ * "1 huruf" yang dilaporkan user) + bentuk tabrakan key lama "  SELECT"
+ * lalu hapus/tambah 2 spasi di awal baris — bentuk yang dulu membuat
+ * rekonsiliasi React kehilangan node di dalam <pre> (removeChild).
+ * Dicek sesudah SETIAP huruf: nilai benar, teks tetap terang, dan
+ * TIDAK ADA kartu ErrorBoundary.
+ *
+ * Assert per skenario utama:
  *  - nilai textarea == teks yang diketik (keystroke benar-benar masuk)
  *  - 10+ baris, scrollTop > 0 (konten meluber, editor harus scroll)
  *  - scrollTop <= scrollHeight - clientHeight (terbatas, tidak lari)
  *  - scrollLeft <= scrollWidth - clientWidth (idem, horizontal)
- *  - <pre> sejajar textarea (selisih rect atas baris pertama <= 1px)
+ *  - teks textarea TETAP TERANG (warna computed terang, bukan transparan)
  *  - gutter sejajar textarea (selisih rect atas nomor pertama <= 1px)
- *  - transform <pre> == translate(-scrollLeft, -scrollTop)
- *  - <pre> terlihat + warnanya bukan transparan (teks tetap terbaca)
- *  - mode darurat "Teks biasa" TIDAK terpicu otomatis
+ *  - transform gutter == -scrollTop
+ *  - burst 20x event scroll sintetis tidak mengubah nilai / memicu crash
+ *    (handler scroll tidak boleh setState)
+ *  - toggle Highlight: pratinjau <pre> muncul berisi span highlight;
+ *    kembali ke Edit: nilai utuh, teks tetap terang
+ *  - tanpa kartu ErrorBoundary dan tanpa exception halaman / console error
  *  - font 16px di mobile (ambang auto-zoom iOS), 12px di desktop
- *  - tanpa exception halaman / console error
  *
  * Pakai: npm run test:code-editor
  * Keluar: 0 = semua lolos, 1 = ada yang gagal.
@@ -232,6 +246,36 @@ async function pressEnter(cdp) {
   });
 }
 
+async function pressDelete(cdp) {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'Delete',
+    code: 'Delete',
+    windowsVirtualKeyCode: 46,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Delete',
+    code: 'Delete',
+    windowsVirtualKeyCode: 46,
+  });
+}
+
+async function pressHome(cdp) {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'Home',
+    code: 'Home',
+    windowsVirtualKeyCode: 36,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Home',
+    code: 'Home',
+    windowsVirtualKeyCode: 36,
+  });
+}
+
 async function typeScript(cdp) {
   for (let i = 0; i < LINES.length; i++) {
     await typeText(cdp, LINES[i]);
@@ -243,25 +287,20 @@ async function typeScript(cdp) {
 const MEASURE_FN = `(() => {
   const ta = document.querySelector('#regression-editor');
   if (!ta) return { error: 'textarea #regression-editor tidak ditemukan' };
-  const wrap = ta.parentElement; // div relative penampung pre + textarea
-  const pre = wrap.querySelector('pre');
+  const wrap = ta.parentElement; // div relative penampung textarea
   const row = wrap.parentElement; // flex row: gutter + area editor
   const gutterCol = row.children[0];
   const gutterInner = gutterCol.firstElementChild;
-  const firstPreLine = pre.querySelector('div');
   const firstGutterLine = gutterInner.querySelector('div');
   const lastGutterLine = gutterInner.querySelector('div:last-child');
   const taRect = ta.getBoundingClientRect();
   const padTop = parseFloat(getComputedStyle(ta).paddingTop);
   const expectedTop = taRect.top + padTop - ta.scrollTop;
-  const preTop = firstPreLine.getBoundingClientRect().top;
   const gutterTop = firstGutterLine.getBoundingClientRect().top;
-  const preCS = getComputedStyle(pre);
   const taCS = getComputedStyle(ta);
   const toggleBtn = [...document.querySelectorAll('button')].find(
-    (b) => b.textContent === 'Teks biasa' || b.textContent === 'Highlight',
+    (b) => b.textContent === 'Highlight' || b.textContent === 'Edit',
   );
-  const m = /translate\\((-?[\\d.]+)px,\\s*(-?[\\d.]+)px\\)/.exec(pre.style.transform || '');
   const gutterM = /translateY\\((-?[\\d.]+)px\\)/.exec(gutterInner.style.transform || '');
   return {
     value: ta.value,
@@ -274,20 +313,34 @@ const MEASURE_FN = `(() => {
     clientWidth: ta.clientWidth,
     scrollTopBoundOk: ta.scrollTop <= ta.scrollHeight - ta.clientHeight + 1,
     scrollLeftBoundOk: ta.scrollLeft <= ta.scrollWidth - ta.clientWidth + 1,
-    preVisible: preCS.display !== 'none' && pre.getClientRects().length > 0,
-    preColor: preCS.color,
-    preFontSize: preCS.fontSize,
+    taColor: taCS.color,
     taFontSize: taCS.fontSize,
     caretColor: taCS.caretColor,
-    preAlignDiff: Math.abs(preTop - expectedTop),
     gutterAlignDiff: Math.abs(gutterTop - expectedTop),
-    preTransformX: m ? parseFloat(m[1]) : null,
-    preTransformY: m ? parseFloat(m[2]) : null,
     gutterTransformY: gutterM ? parseFloat(gutterM[1]) : null,
-    plainModeAutoTriggered: toggleBtn ? toggleBtn.textContent === 'Highlight' : null,
+    toggleLabel: toggleBtn ? toggleBtn.textContent : null,
     gutterWidth: gutterCol.getBoundingClientRect().width,
     lastGutterLineVisible:
       lastGutterLine.getBoundingClientRect().right <= gutterCol.getBoundingClientRect().right + 1,
+    errorBoundary: document.body.innerText.includes('Terjadi kesalahan'),
+  };
+})()`;
+
+const PREVIEW_MEASURE_FN = `(() => {
+  const pre = document.querySelector('pre');
+  if (!pre) return { error: 'pre pratinjau tidak ditemukan' };
+  const spans = pre.querySelectorAll('span');
+  const preCS = getComputedStyle(pre);
+  const toggleBtn = [...document.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Highlight' || b.textContent === 'Edit',
+  );
+  return {
+    preVisible: preCS.display !== 'none' && pre.getClientRects().length > 0,
+    spanCount: spans.length,
+    preColor: preCS.color,
+    textareaPresent: !!document.querySelector('#regression-editor'),
+    toggleLabel: toggleBtn ? toggleBtn.textContent : null,
+    errorBoundary: document.body.innerText.includes('Terjadi kesalahan'),
   };
 })()`;
 
@@ -315,6 +368,36 @@ function colorAlpha(color) {
   return 1; // format lain yang dikenal tanpa alpha = opaque
 }
 
+// Terang = kanal RGB semuanya >= 150 (zinc-200 = 228,228,231) atau, untuk
+// oklch()/oklab() (Tailwind v4), lightness >= 0.8; untuk color(srgb ...)
+// kanal 0..1 semuanya >= 0.59. Transparan/gelap = gagal — ini yang
+// menangkap gejala "sesudah 1 huruf teks jadi gelap".
+function colorIsLight(color) {
+  if (!color) return false;
+  const c = color.trim().toLowerCase();
+  if (c === 'transparent') return false;
+  let m = /rgba?\(([^)]+)\)/.exec(c);
+  if (m) {
+    const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
+    if (parts.length === 4 && parts[3] === 0) return false;
+    return parts[0] >= 150 && parts[1] >= 150 && parts[2] >= 150;
+  }
+  m = /(?:oklch|oklab)\(([^)]+)\)/.exec(c);
+  if (m) {
+    const nums = m[1].split('/')[0].trim().split(/\s+/);
+    const first = parseFloat(nums[0]);
+    const slash = m[1].split('/');
+    if (slash.length > 1 && parseFloat(slash[1].trim()) === 0) return false;
+    return !Number.isNaN(first) && first >= 0.8;
+  }
+  m = /color\(\s*srgb\s+([^)]+)\)/.exec(c);
+  if (m) {
+    const parts = m[1].trim().split(/\s+/).map((s) => parseFloat(s));
+    return parts.length >= 3 && parts[0] >= 0.59 && parts[1] >= 0.59 && parts[2] >= 0.59;
+  }
+  return colorAlpha(color) > 0;
+}
+
 function checkScenario(name, measured, exceptions, expectedFontSize) {
   const checks = [];
   const ok = (label, pass, detail = '') => checks.push({ label, pass, detail });
@@ -331,24 +414,40 @@ function checkScenario(name, measured, exceptions, expectedFontSize) {
     `scrollTop=${measured.scrollTop} scrollHeight=${measured.scrollHeight} clientHeight=${measured.clientHeight}`);
   ok('scrollLeft terbatas', measured.scrollLeftBoundOk,
     `scrollLeft=${measured.scrollLeft} scrollWidth=${measured.scrollWidth} clientWidth=${measured.clientWidth}`);
-  ok('pre terlihat (tidak hidden)', measured.preVisible === true);
-  ok('teks pre terbaca (warna bukan transparan)', colorAlpha(measured.preColor) > 0,
-    `color=${measured.preColor}`);
+  ok('teks textarea tetap terang (bukan transparan/gelap)', colorIsLight(measured.taColor),
+    `color=${measured.taColor}`);
   ok('caret terlihat', colorAlpha(measured.caretColor) > 0, `caretColor=${measured.caretColor}`);
-  ok('pre sejajar textarea (<=1px)', measured.preAlignDiff <= 1, `selisih=${measured.preAlignDiff.toFixed(2)}px`);
   ok('gutter sejajar textarea (<=1px)', measured.gutterAlignDiff <= 1, `selisih=${measured.gutterAlignDiff.toFixed(2)}px`);
-  ok('transform pre == -scrollLeft/-scrollTop',
-    measured.preTransformX === -measured.scrollLeft && measured.preTransformY === -measured.scrollTop,
-    `transform=(${measured.preTransformX}, ${measured.preTransformY}) scroll=(${measured.scrollLeft}, ${measured.scrollTop})`);
   ok('transform gutter == -scrollTop', measured.gutterTransformY === -measured.scrollTop,
     `gutterY=${measured.gutterTransformY} scrollTop=${measured.scrollTop}`);
-  ok('mode darurat tidak terpicu otomatis', measured.plainModeAutoTriggered === false);
-  ok(`font ${expectedFontSize} (textarea + pre)`,
-    measured.taFontSize === expectedFontSize && measured.preFontSize === expectedFontSize,
-    `textarea=${measured.taFontSize} pre=${measured.preFontSize}`);
+  ok('tombol toggle berlabel Highlight (mode edit)', measured.toggleLabel === 'Highlight',
+    `label=${measured.toggleLabel}`);
+  ok(`font ${expectedFontSize} (textarea)`,
+    measured.taFontSize === expectedFontSize,
+    `textarea=${measured.taFontSize}`);
   ok('nomor baris terakhir utuh di gutter', measured.lastGutterLineVisible === true,
     `lebar gutter=${measured.gutterWidth.toFixed(1)}px`);
+  ok('tanpa kartu ErrorBoundary', measured.errorBoundary === false);
   ok('tanpa exception halaman', exceptions.length === 0, exceptions.slice(0, 3).join(' | '));
+  return checks;
+}
+
+function checkPreview(name, preview, exceptions) {
+  const checks = [];
+  const ok = (label, pass, detail = '') => checks.push({ label, pass, detail });
+  if (preview.error) {
+    ok('pratinjau muncul', false, preview.error);
+    return checks;
+  }
+  ok('pratinjau <pre> terlihat', preview.preVisible === true);
+  ok('pratinjau berisi span highlight', preview.spanCount > 0, `${preview.spanCount} span`);
+  ok('teks pratinjau terbaca (warna bukan transparan)', colorAlpha(preview.preColor) > 0,
+    `color=${preview.preColor}`);
+  ok('textarea tidak tampil saat pratinjau', preview.textareaPresent === false);
+  ok('tombol toggle berlabel Edit (mode pratinjau)', preview.toggleLabel === 'Edit',
+    `label=${preview.toggleLabel}`);
+  ok('tanpa kartu ErrorBoundary di pratinjau', preview.errorBoundary === false);
+  ok('tanpa exception halaman di pratinjau', exceptions.length === 0, exceptions.slice(0, 3).join(' | '));
   return checks;
 }
 
@@ -389,6 +488,122 @@ async function runScenario(cdp, { name, width, height, mobile, fontSize }) {
   await sleepMs(500); // beri waktu scroll handler + React settle
   const measured = await cdp.evaluate(MEASURE_FN);
   const checks = checkScenario(name, measured, exceptions, fontSize);
+
+  // Burst 20x event scroll sintetis (meniru keyboard virtual yang memicu
+  // banyak event scroll sambil mengetik): handler scroll TIDAK BOLEH
+  // setState, jadi burst ini tidak boleh mengubah nilai / memicu crash.
+  await cdp.evaluate(`(() => { const ta = document.querySelector('#regression-editor'); for (let i = 0; i < 20; i++) ta.dispatchEvent(new Event('scroll')); return true; })()`);
+  await sleepMs(200);
+  const afterBurst = await cdp.evaluate(`(() => ({ value: document.querySelector('#regression-editor').value, eb: document.body.innerText.includes('Terjadi kesalahan') }))()`);
+  checks.push({ label: 'burst 20x scroll tidak mengubah nilai', pass: afterBurst.value === EXPECTED_TEXT, detail: '' });
+  checks.push({ label: 'burst 20x scroll tanpa ErrorBoundary', pass: afterBurst.eb === false, detail: '' });
+
+  // Toggle ke pratinjau Highlight, lalu kembali ke Edit.
+  await cdp.evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Highlight')?.click()`);
+  await sleepMs(300);
+  const preview = await cdp.evaluate(PREVIEW_MEASURE_FN);
+  for (const c of checkPreview(name, preview, exceptions)) checks.push(c);
+  await cdp.evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Edit')?.click()`);
+  await sleepMs(300);
+  const back = await cdp.evaluate(`(() => { const ta = document.querySelector('#regression-editor'); if (!ta) return { error: 'textarea hilang sesudah kembali ke Edit' }; return { value: ta.value, color: getComputedStyle(ta).color, eb: document.body.innerText.includes('Terjadi kesalahan') }; })()`);
+  if (back.error) {
+    checks.push({ label: 'kembali ke Edit: textarea ada lagi', pass: false, detail: back.error });
+  } else {
+    checks.push({ label: 'kembali ke Edit: nilai utuh', pass: back.value === EXPECTED_TEXT, detail: '' });
+    checks.push({ label: 'kembali ke Edit: teks tetap terang', pass: colorIsLight(back.color), detail: `color=${back.color}` });
+    checks.push({ label: 'kembali ke Edit: tanpa ErrorBoundary', pass: back.eb === false, detail: '' });
+  }
+
+  let passed = 0;
+  for (const c of checks) {
+    console.log(`  ${c.pass ? 'PASS' : 'FAIL'}  ${c.label}${c.detail ? ` — ${c.detail}` : ''}`);
+    if (c.pass) passed++;
+  }
+  console.log(`  -> ${passed}/${checks.length} lolos`);
+  return checks.every((c) => c.pass);
+}
+
+// Skenario probe tabrakan key (mobile saja — HP user yang crash).
+// Mengetik "select" huruf demi huruf (jalur "1 huruf" yang dilaporkan
+// user), lalu bentuk "  SELECT" (teks polos di indeks 0 + span highlight
+// key=0 — tabrakan yang dulu membuat React kehilangan node di <pre>),
+// hapus 2 spasi awal (Home + Delete), tambah lagi 2 spasi awal, lalu
+// toggle pratinjau. Dicek sesudah SETIAP langkah: nilai benar, teks
+// tetap terang, tanpa kartu ErrorBoundary, tanpa exception.
+async function runProbeScenario(cdp, { name, width, height, mobile }) {
+  console.log(`\n== Skenario ${name} (${width}x${height}${mobile ? ' mobile' : ''}) ==`);
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: mobile ? 2 : 1,
+    mobile,
+  });
+  const exceptions = [];
+  const onException = (p) => {
+    exceptions.push(p.exceptionDetails?.exception?.description ?? p.exceptionDetails?.text ?? 'exception');
+  };
+  const onLog = (p) => {
+    if (p.entry?.level === 'error') {
+      const where = `${p.entry.url ?? ''} ${p.entry.text ?? ''}`;
+      if (/favicon/i.test(where)) return;
+      exceptions.push(`console.error: ${p.entry.text}`);
+    }
+  };
+  cdp.on('Runtime.exceptionThrown', onException);
+  cdp.on('Log.entryAdded', onLog);
+
+  const loadPromise = cdp.waitForEvent('Page.loadEventFired', 20000);
+  await cdp.send('Page.navigate', { url: cdp.harnessUrl });
+  await loadPromise;
+  await waitFor(
+    async () => (await cdp.evaluate(`!!document.querySelector('#regression-editor')`)) === true,
+    { timeout: 15000, label: 'editor muncul' },
+  );
+  await cdp.evaluate(`document.querySelector('#regression-editor').focus()`);
+  const checks = [];
+  const ok = (label, pass, detail = '') => checks.push({ label, pass, detail });
+  const PROBE_FN = `(() => { const ta = document.querySelector('#regression-editor'); if (!ta) return { error: 'tidak ada textarea' }; return { value: ta.value, color: getComputedStyle(ta).color, eb: document.body.innerText.includes('Terjadi kesalahan') }; })()`;
+  const probe = async (label, expectedValue) => {
+    const m = await cdp.evaluate(PROBE_FN);
+    if (m.error) {
+      ok(`${label}: editor ada`, false, m.error);
+      return;
+    }
+    ok(`${label}: nilai benar`, m.value === expectedValue, `dapat ${JSON.stringify(m.value)}`);
+    ok(`${label}: teks tetap terang`, colorIsLight(m.color), `color=${m.color}`);
+    ok(`${label}: tanpa ErrorBoundary`, m.eb === false);
+  };
+
+  let typed = '';
+  for (const ch of 'select') {
+    await typeText(cdp, ch);
+    typed += ch;
+    await sleepMs(60);
+    await probe(`ketik "${typed}"`, typed);
+  }
+  await pressEnter(cdp);
+  await typeText(cdp, '  SELECT');
+  await sleepMs(100);
+  await probe('baris "  SELECT"', 'select\n  SELECT');
+  await pressHome(cdp);
+  await pressDelete(cdp);
+  await pressDelete(cdp);
+  await sleepMs(100);
+  await probe('hapus 2 spasi awal ("SELECT")', 'select\nSELECT');
+  await pressHome(cdp);
+  await typeText(cdp, '  ');
+  await sleepMs(100);
+  await probe('tambah 2 spasi awal ("  SELECT")', 'select\n  SELECT');
+  // Pratinjau highlight untuk isi yang sama (bentuk tabrakan ikut dirender).
+  await cdp.evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Highlight')?.click()`);
+  await sleepMs(300);
+  const preview = await cdp.evaluate(PREVIEW_MEASURE_FN);
+  for (const c of checkPreview(name, preview, exceptions)) checks.push(c);
+  await cdp.evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Edit')?.click()`);
+  await sleepMs(300);
+  await probe('kembali ke Edit', 'select\n  SELECT');
+  ok('tanpa exception halaman', exceptions.length === 0, exceptions.slice(0, 3).join(' | '));
+
   let passed = 0;
   for (const c of checks) {
     console.log(`  ${c.pass ? 'PASS' : 'FAIL'}  ${c.label}${c.detail ? ` — ${c.detail}` : ''}`);
@@ -491,6 +706,12 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Log.enable');
 
+    const probeOk = await runProbeScenario(cdp, {
+      name: 'probe-tabrakan-key',
+      width: 390,
+      height: 844,
+      mobile: true,
+    });
     const mobileOk = await runScenario(cdp, {
       name: 'mobile',
       width: 390,
@@ -505,9 +726,10 @@ async function main() {
       mobile: false,
       fontSize: '12px',
     });
+    const allOk = probeOk && mobileOk && desktopOk;
 
-    console.log(`\n${mobileOk && desktopOk ? 'SEMUA SKENARIO LOLOS' : 'ADA SKENARIO GAGAL'}`);
-    process.exitCode = mobileOk && desktopOk ? 0 : 1;
+    console.log(`\n${allOk ? 'SEMUA SKENARIO LOLOS' : 'ADA SKENARIO GAGAL'}`);
+    process.exitCode = allOk ? 0 : 1;
   } catch (err) {
     console.error(`\nERROR: ${err.message}`);
     if (viteOutput) console.error(`--- output Vite ---\n${viteOutput.slice(-2000)}`);

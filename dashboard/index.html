@@ -1,7 +1,15 @@
 <!doctype html>
-<html lang="en">
+<!-- translate="no" di <html> + meta google notranslate: seluruh dashboard
+     adalah konsol developer berisi kode/SQL — Chrome Translate TIDAK BOLEH
+     memutasi DOM React di mana pun. Mutasi DOM eksternal di dalam subtree
+     React adalah pemicu crash "Failed to execute 'removeChild' on 'Node'"
+     yang terbukti di ronde 4 (REPRO S11D/S11C, video user 2026-12-02:
+     teks editor tampil terjemahan Indonesia). Ini mitigasi, bukan jaminan:
+     pengguna tetap bisa memaksa terjemah manual lewat menu Chrome. -->
+<html lang="en" translate="no">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google" content="notranslate" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ForgeBase — Console</title>
