@@ -99,6 +99,29 @@ export function requireConsoleUser(req: FastifyRequest): ConsoleUser {
   }
 }
 
+/**
+ * Verifikasi console JWT SEKALIGUS status ban di DB (Fase 4 item 4).
+ * requireConsoleUser() di atas hanya memverifikasi signature — akun
+ * yang di-ban setelah token terbit tetap lolos di sana sampai token
+ * kedaluwarsa (15 menit). Helper ini menutup celah itu: tiap request
+ * meng-query `banned` di forge.console_users, dan akun yang di-ban
+ * (atau sudah tidak ada barisnya) langsung ditolak 401 "account is
+ * disabled" — setara dengan yang sudah dilakukan requireConsoleProject
+ * untuk route proyek sejak Fase 2 item 14. Route platform
+ * (platformB.ts / platformExtras.ts) dan route console memakai
+ * helper ini; route proyek tetap memakai requireConsoleProject.
+ */
+export async function requireConsoleUserLive(req: FastifyRequest): Promise<ConsoleUser> {
+  const user = requireConsoleUser(req);
+  const { rows } = await pool.query(
+    "SELECT banned FROM forge.console_users WHERE id = $1",
+    [user.id],
+  );
+  if (rows.length === 0 || rows[0].banned)
+    throw new ApiError(401, "account is disabled");
+  return user;
+}
+
 export async function getProjectByRef(ref: string): Promise<ProjectIdentity> {
   const { rows } = await pool.query(
     "SELECT ref, api_key, jwt_secret FROM forge.projects WHERE ref = $1",

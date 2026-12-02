@@ -32,6 +32,7 @@ import {
 import { getTableDef, projectSchema } from "./tables";
 import { policyFilterWhere } from "./policies";
 import { logAudit } from "./audit";
+import { logDataAudit, actorFromProjectAccess } from "../dataAudit";
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -1295,7 +1296,8 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/:ref/rpc/:name", async (req, reply) => {
     const { ref, name } = req.params as { ref: string; name: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role } = auth;
     if (!isValidIdent(name)) throw badRequest("invalid function name");
     const fn = await getProjectFunction(ref, name);
     if (!fn) throw notFound(`function not found: ${name}`);
@@ -1338,6 +1340,24 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
+    // Fase 4 item 5 — audit invokasi RPC (satu baris per pemanggilan
+    // yang berhasil; action "rpc", table_name = nama fungsi, filter =
+    // argumen JSON, row_count = baris hasil; null untuk void). BATASAN
+    // JUJUR: isi fungsi RPC adalah SQL arbitrer, jadi baris tabel yang
+    // diubah DI DALAM fungsi tidak bisa ditentukan dengan pasti — tidak
+    // ada baris audit insert/update/delete per baris untuk efek samping
+    // RPC. Yang tercatat hanya invokasinya; audit per baris atas efek
+    // RPC harus lewat jalur REST/batch. Di-await supaya pembaca audit
+    // langsung melihat entrinya setelah respons; best-effort, tidak
+    // pernah throw. Panggilan yang gagal (400/403/500) tidak diaudit.
+    await logDataAudit({
+      projectRef: ref,
+      table: name,
+      action: "rpc",
+      actor: actorFromProjectAccess(req, auth),
+      rowCount: fn.returns === "void" ? null : rows.length,
+      filter: JSON.stringify(argsIn),
+    });
     if (fn.returns === "void") return reply.send({ ok: true });
     return reply.send({
       data: rows.map((row) => {

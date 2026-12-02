@@ -58,7 +58,7 @@ function schema(ref: string): string {
  * dari driver dan dibiarkan apa adanya (lihat validateValue).
  * Kolom lain tidak disentuh (timestamptz `created_at` tetap ISO).
  */
-function serializeRow(row: Record<string, unknown>, cols: ColumnDef[]): Record<string, unknown> {
+export function serializeRow(row: Record<string, unknown>, cols: ColumnDef[]): Record<string, unknown> {
   let dateCols: string[] | null = null;
   for (const c of cols) {
     if (c.type === "date") (dateCols ??= []).push(c.name);
@@ -73,8 +73,10 @@ function serializeRow(row: Record<string, unknown>, cols: ColumnDef[]): Record<s
 }
 
 /** Baris yang sama, tapi dengan kolom yang tidak boleh dibaca actor
- * sudah dibuang (dipakai untuk payload audit before/after). */
-async function auditableRow(
+ * sudah dibuang (dipakai untuk payload audit before/after). Diekspor
+ * supaya jalur batch (routes/batch.ts) memakai pola audit yang sama
+ * persis dengan REST (Fase 4 item 5). */
+export async function auditableRow(
   ref: string,
   table: string,
   role: ProjectRole,

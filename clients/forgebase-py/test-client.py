@@ -55,7 +55,7 @@ def main():
         status, signup = raw_post(
             base, "/auth/signup",
             {"email": email, "password": "PyClientTest123"})
-        check("console signup", status == 200 and bool(signup.get("token")), status)
+        check("console signup", status == 201 and bool(signup.get("token")), status)
         console_token = signup.get("token")
 
     # 1. Console client: create a project.

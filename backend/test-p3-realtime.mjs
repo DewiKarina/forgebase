@@ -100,6 +100,12 @@ async function startServer(which) {
         DATABASE_URL: DB_URL,
         FORGE_JWT_SECRET: JWT_SECRET,
         RATE_LIMIT_GLOBAL: "10000",
+        // M8 menyiram 250 + 150 insert REST ke satu proyek dalam
+        // sekejap — jauh di atas default 300/menit per proyek.
+        // Limit default itu sendiri diuji di test-p2-limits.sh
+        // seksi 6; di sini server tes dilonggarkan seperti ember
+        // global di atas, supaya tes menguji replay, bukan limiter.
+        RATE_LIMIT_PROJECT_PER_MINUTE: "10000",
         STORAGE_DIR: `/tmp/forgebase-p3-17-storage-${fd}`,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -638,6 +644,189 @@ async function main() {
   try {
     wsE.close();
   } catch {}
+
+  // ==== M8: replay paginasi (Fase 4 item 7) ====
+  // Replay dulu mentok 100 pesan; sekarang ada `limit` (default 100,
+  // maks 1000, di-clamp bukan error) + `has_more`/`next_since` untuk
+  // jalan halaman demi halaman. Buktikan: 250 pesan kembali lengkap
+  // lewat 3 halaman tanpa duplikat, default tetap 100, clamp jalan,
+  // dan SDK mengikuti paginasi sendiri saat reconnect.
+  console.log("\n== M8. Replay paginasi >100 pesan ==");
+  const bulk = await api(BASE_A, `/api/v1/${REF}/tables`, {
+    method: "POST",
+    token: consoleToken,
+    body: {
+      name: "bulk",
+      columns: [{ name: "title", type: "text", nullable: false }],
+    },
+  });
+  check("M8 tabel bulk dibuat", bulk.status === 201, `HTTP ${bulk.status}`);
+  const N_BULK = 250;
+  const bulkIds = [];
+  let seedOk = true;
+  for (let base = 0; base < N_BULK; base += 25) {
+    const idxs = [];
+    for (let i = base; i < Math.min(base + 25, N_BULK); i++) idxs.push(i);
+    const res = await Promise.all(
+      idxs.map((i) =>
+        api(BASE_A, `/api/v1/${REF}/tables/bulk`, {
+          method: "POST",
+          apiKey: APIKEY,
+          body: { title: `bulk-${i}` },
+        }),
+      ),
+    );
+    for (const r of res) {
+      if (r.status !== 201 || !r.data?.id) seedOk = false;
+      bulkIds.push(r.data?.id);
+    }
+  }
+  check("M8 seed 250 baris bulk via REST", seedOk && bulkIds.filter(Boolean).length === N_BULK);
+  const listBulk = await api(BASE_A, `/api/v1/${REF}/tables/bulk?limit=1`, { apiKey: APIKEY });
+  check("M8 count bulk = 250", listBulk.data?.count === N_BULK, `count=${listBulk.data?.count}`);
+  const histBulk = Number(
+    psql(`SELECT count(*) FROM forge.realtime_history WHERE project='${REF}' AND kind='change' AND scope='bulk'`),
+  );
+  check("M8 history bulk = 250 baris", histBulk === N_BULK, `baris=${histBulk}`);
+
+  const wsF = await connectWs(WS_B);
+  const msgsF = collect(wsF);
+  wsF.send(JSON.stringify({ type: "subscribe", project: REF, table: "bulk", token: APIKEY }));
+  check("M8 subscribe ack bulk", await waitFor(() => msgsF.some((m) => m.type === "subscribed" && m.table === "bulk"), 5000));
+  const lastReplayF = (pred) => {
+    const reps = msgsF.filter((m) => m.type === "replay" && (!pred || pred(m)));
+    return reps[reps.length - 1];
+  };
+  // Halaman 1: tanpa limit -> default 100.
+  wsF.send(JSON.stringify({ type: "replay", project: REF, table: "bulk", since: 0 }));
+  check(
+    "M8 hal.1 tanpa limit -> 100 pesan, has_more, limit=100",
+    await waitFor(() => {
+      const r = lastReplayF((m) => m.since === 0 && m.limit === 100);
+      return !!r && r.messages.length === 100 && r.has_more === true && typeof r.next_since === "number";
+    }, 5000),
+    JSON.stringify(lastReplayF((m) => m.since === 0))?.slice(0, 200),
+  );
+  const p1 = lastReplayF((m) => m.since === 0 && m.limit === 100);
+  check(
+    "M8 hal.1 next_since = seq pesan ke-100",
+    p1?.next_since === p1?.messages?.[99]?.seq,
+    `next_since=${p1?.next_since} seq100=${p1?.messages?.[99]?.seq}`,
+  );
+  // Halaman 2: sejak cursor hal.1.
+  wsF.send(JSON.stringify({ type: "replay", project: REF, table: "bulk", since: p1.next_since }));
+  check(
+    "M8 hal.2 -> 100 pesan, has_more",
+    await waitFor(() => {
+      const r = lastReplayF((m) => m.since === p1.next_since);
+      return !!r && r.messages.length === 100 && r.has_more === true && typeof r.next_since === "number";
+    }, 5000),
+  );
+  const p2 = lastReplayF((m) => m.since === p1.next_since);
+  // Halaman 3: sisa 50, has_more false.
+  wsF.send(JSON.stringify({ type: "replay", project: REF, table: "bulk", since: p2.next_since }));
+  check(
+    "M8 hal.3 -> 50 pesan, has_more=false",
+    await waitFor(() => {
+      const r = lastReplayF((m) => m.since === p2.next_since);
+      return !!r && r.messages.length === 50 && r.has_more === false;
+    }, 5000),
+  );
+  const p3 = lastReplayF((m) => m.since === p2.next_since);
+  const allSeqs = [...p1.messages, ...p2.messages, ...p3.messages].map((m) => m.seq);
+  const allTitles = [...p1.messages, ...p2.messages, ...p3.messages].map((m) => m.row?.title);
+  check("M8 3 halaman = 250 pesan", allSeqs.length === 250, `total=${allSeqs.length}`);
+  check("M8 tanpa duplikat: 250 seq unik", new Set(allSeqs).size === 250, `unik=${new Set(allSeqs).size}`);
+  check(
+    "M8 seq menaik antar halaman (tidak loncat/ulang)",
+    allSeqs.every((s, i) => i === 0 || s > allSeqs[i - 1]),
+  );
+  check(
+    "M8 semua judul bulk-0..bulk-249 hadir tepat 1x",
+    new Set(allTitles).size === 250 && allTitles.every((t) => /^bulk-\d+$/.test(t ?? "")),
+    `unik=${new Set(allTitles).size}`,
+  );
+  // Clamp: limit 5000 -> 1000 (bukan error), semua 250 dalam 1 halaman.
+  wsF.send(JSON.stringify({ type: "replay", project: REF, table: "bulk", since: 0, limit: 5000 }));
+  check(
+    "M8 limit=5000 di-clamp ke 1000: 250 pesan 1 halaman, has_more=false",
+    await waitFor(() => {
+      const r = lastReplayF((m) => m.limit === 1000);
+      return !!r && r.messages.length === 250 && r.has_more === false;
+    }, 5000),
+    JSON.stringify(lastReplayF((m) => m.limit === 1000))?.slice(0, 200),
+  );
+  // limit kecil dihormati: 50 per halaman.
+  wsF.send(JSON.stringify({ type: "replay", project: REF, table: "bulk", since: 0, limit: 50 }));
+  check(
+    "M8 limit=50 -> 50 pesan, has_more, next_since = seq ke-50",
+    await waitFor(() => {
+      const r = lastReplayF((m) => m.limit === 50);
+      return !!r && r.messages.length === 50 && r.has_more === true && r.next_since === r.messages[49].seq;
+    }, 5000),
+  );
+  try {
+    wsF.close();
+  } catch {}
+
+  // SDK mengikuti paginasi sendiri: 1 baris live, lalu 150 baris
+  // ditulis selagi B mati — saat reconnect SDK harus menerima ke-150
+  // itu lengkap (2 halaman server) masing-masing tepat 1x.
+  console.log("\n== M8b. SDK mengikuti paginasi replay saat reconnect ==");
+  const fbBulk = createClient(BASE_B, REF, APIKEY);
+  const sdkBulkSeen = [];
+  let sdkBulkStatus = null;
+  const chBulk = fbBulk
+    .channel("bulk", { reconnectBaseDelayMs: 200, reconnectMaxDelayMs: 2000 })
+    .on("*", (p) => sdkBulkSeen.push(p.row?.id))
+    .onStatus((s) => {
+      sdkBulkStatus = s;
+    });
+  chBulk.subscribe();
+  check("M8b SDK bulk SUBSCRIBED", await waitFor(() => sdkBulkStatus === "SUBSCRIBED", 10000), `status=${sdkBulkStatus}`);
+  const liveBulk = await api(BASE_B, `/api/v1/${REF}/tables/bulk`, {
+    method: "POST",
+    apiKey: APIKEY,
+    body: { title: "sdk-live" },
+  });
+  check("M8b SDK terima 1 baris live", await waitFor(() => sdkBulkSeen.includes(liveBulk.data?.id), 5000));
+  await stopServer("B");
+  await sleep(1000);
+  const N_MISSED = 150;
+  const missedIds = [];
+  let missedOk = true;
+  for (let base = 0; base < N_MISSED; base += 25) {
+    const idxs = [];
+    for (let i = base; i < Math.min(base + 25, N_MISSED); i++) idxs.push(i);
+    const res = await Promise.all(
+      idxs.map((i) =>
+        api(BASE_A, `/api/v1/${REF}/tables/bulk`, {
+          method: "POST",
+          apiKey: APIKEY,
+          body: { title: `missed-${i}` },
+        }),
+      ),
+    );
+    for (const r of res) {
+      if (r.status !== 201 || !r.data?.id) missedOk = false;
+      missedIds.push(r.data?.id);
+    }
+  }
+  check("M8b 150 baris ditulis via A selagi B mati", missedOk && missedIds.filter(Boolean).length === N_MISSED);
+  await startServer("B");
+  const gotAllMissed = await waitFor(
+    () => missedIds.every((id) => sdkBulkSeen.includes(id)),
+    30000,
+  );
+  check("M8b SDK terima ke-150 baris tertinggal setelah reconnect", gotAllMissed, `diterima ${sdkBulkSeen.filter((id) => missedIds.includes(id)).length}/150`);
+  const countMissed = (id) => sdkBulkSeen.filter((x) => x === id).length;
+  check(
+    "M8b tanpa duplikat: tiap baris tertinggal tepat 1x",
+    missedIds.every((id) => countMissed(id) === 1),
+    `duplikat: ${missedIds.filter((id) => countMissed(id) !== 1).slice(0, 3)}`,
+  );
+  check("M8b SDK status kembali SUBSCRIBED", sdkBulkStatus === "SUBSCRIBED", `status=${sdkBulkStatus}`);
+  chBulk.unsubscribe();
 
   // ==== R: regresi realtime Fase 2 melawan instance B ====
   console.log("\n== R. Regresi realtime Fase 2 (test-p2-rest-ws.mjs, via B) ==");

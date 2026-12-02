@@ -52,15 +52,29 @@ function hashToken(raw: string): string {
  * raw token is only ever inside the emailed link, never in an API
  * response) -> GET/POST /auth/:ref/confirm?token=... sets
  * email_verified=true + email_verified_at.
+ *
+ * Fase 4 item 6 — confirm ikut fail-closed di produksi seperti
+ * reset/magic (Fase 3 item 19): di produksi tanpa SMTP, pengiriman
+ * email confirm GAGAL 503 dan TIDAK membuat token + TIDAK menulis
+ * outbox (lihat assertSmtpForSensitiveEmail + sendEmailConfirmation).
+ * Di non-produksi perilaku tetap seperti dulu (outbox-dev). Signup
+ * sendiri tetap 201 di produksi tanpa SMTP — pengiriman confirm di
+ * signup bersifat best-effort (lihat projectAuth.ts), jadi yang gagal
+ * hanya pengiriman emailnya, bukan signup-nya.
  */
 export const CONFIRM_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Create a confirm token and email it with the 'confirm' template. */
+/** Create a confirm token and email it with the 'confirm' template.
+ * Fase 4 item 6: gate SMTP dicek SEBELUM token dibuat — di produksi
+ * tanpa SMTP ini melempar 503 dan tidak ada token confirm baru maupun
+ * baris outbox yang tercipta. Di signup, pemanggil (projectAuth.ts)
+ * menangkap error ini supaya signup tetap 201 (best-effort). */
 export async function sendEmailConfirmation(
   projectRef: string,
   userId: string,
   email: string,
 ): Promise<void> {
+  assertSmtpForSensitiveEmail("confirm");
   const raw = await createAuthToken(projectRef, userId, "confirm", CONFIRM_TOKEN_TTL_MS);
   const link = `${publicBaseUrl()}/auth/${projectRef}/confirm?token=${raw}`;
   await sendAuthEmail(projectRef, "confirm", email, link);
@@ -193,25 +207,56 @@ export function emailDelivery(): EmailDelivery {
 }
 
 /**
- * Fail closed for access-granting email (reset + magic) in
- * production without SMTP: a reset/magic link sitting in
- * forge.outbox is readable by the project owner, so in production
- * the request must fail with a clear 503 instead of leaking the
- * link there. Call BEFORE creating the token, so no dangling token
- * is left behind. The "confirm" kind is NOT gated here: it only
- * marks an inbox verified, and signup sends it best-effort (see
- * projectAuth.ts) — gating it would turn a missing mail server into
- * failed signups; it stays on the old SMTP-or-outbox path.
+ * Fail closed for access-granting / verification email (reset + magic
+ * + confirm) in production without SMTP: a reset/magic/confirm link
+ * sitting in forge.outbox is readable by the project owner, so in
+ * production the request must fail with a clear 503 instead of
+ * leaking the link there. Call BEFORE creating the token, so no
+ * dangling token is left behind.
+ *
+ * Fase 3 item 19 memberlakukan ini untuk "reset" dan "magic"; Fase 4
+ * item 6 menambahkan "confirm" dengan aturan yang SAMA — confirm
+ * memang hanya menandai inbox terverifikasi, tapi link-nya tetap
+ * sensitif (siapa pun yang membacanya dari outbox bisa memverifikasi
+ * email orang lain), dan konsistensi aturan lebih penting daripada
+ * pengecualian. Satu-satunya pengecualian yang tersisa: signup
+ * memanggil sendEmailConfirmation secara best-effort — di produksi
+ * tanpa SMTP signup tetap 201, hanya email confirm-nya yang tidak
+ * terkirim (lihat projectAuth.ts).
  */
-export function assertSmtpForSensitiveEmail(kind: "reset" | "magic"): void {
+export function assertSmtpForSensitiveEmail(kind: "reset" | "magic" | "confirm"): void {
   if (isProduction && !smtpConfigured) {
-    throw new ApiError(
-      503,
-      "email is not configured on this server — password reset and magic links " +
-        "are unavailable in production without SMTP. Set SMTP_HOST (and " +
-        "SMTP_PORT/SMTP_USER/SMTP_PASS) to enable them.",
-    );
+    throw new ApiError(503, smtpNotConfiguredMessage(kind));
   }
+}
+
+/** Pesan 503 yang konsisten untuk ketiga jenis email sensitif. */
+function smtpNotConfiguredMessage(kind: "reset" | "magic" | "confirm"): string {
+  const label =
+    kind === "reset"
+      ? "password reset links"
+      : kind === "magic"
+        ? "magic links"
+        : "email confirmation";
+  return (
+    "email is not configured on this server — " +
+    `${label} are unavailable in production without SMTP. Set SMTP_HOST (and ` +
+    "SMTP_PORT/SMTP_USER/SMTP_PASS) to enable them."
+  );
+}
+
+/** Pesan 503 saat pengiriman SMTP gagal di produksi. */
+function smtpSendFailedMessage(kind: "reset" | "magic" | "confirm"): string {
+  const label =
+    kind === "reset"
+      ? "password reset links"
+      : kind === "magic"
+        ? "magic links"
+        : "email confirmation";
+  return (
+    "failed to send email via SMTP — " +
+    `${label} are unavailable until the mail server is fixed.`
+  );
 }
 
 export const DEFAULT_TEMPLATES: Record<TemplateKind, { subject: string; body: string }> = {
@@ -257,11 +302,10 @@ function getTransporter(): nodemailer.Transporter {
  * forge.outbox (dev mode) so recovery / magic links still work without
  * a mail server.
  *
- * Fase 3 item 19 — production is fail-closed for the access-granting
- * kinds ("reset", "magic"): without SMTP the call throws 503 instead
- * of writing the link to the outbox, and a failed SMTP send also
- * throws instead of falling back to the outbox. The "confirm" kind
- * keeps the old fallback (see assertSmtpForSensitiveEmail).
+ * Fase 3 item 19 + Fase 4 item 6 — production is fail-closed for the
+ * sensitive kinds ("reset", "magic", "confirm"): without SMTP the call
+ * throws 503 instead of writing the link to the outbox, and a failed
+ * SMTP send also throws instead of falling back to the outbox.
  * Returns how the mail was delivered ("smtp" or "outbox-dev").
  */
 async function sendAuthEmail(
@@ -277,7 +321,7 @@ async function sendAuthEmail(
   const tpl = rows[0] || DEFAULT_TEMPLATES[kind];
   const subject = renderTemplate(tpl.subject, { email: toEmail, link });
   const body = renderTemplate(tpl.body, { email: toEmail, link });
-  const sensitive = kind === "reset" || kind === "magic";
+  const sensitive = kind === "reset" || kind === "magic" || kind === "confirm";
   if (smtpConfigured) {
     try {
       await getTransporter().sendMail({
@@ -293,24 +337,15 @@ async function sendAuthEmail(
       if (isProduction && sensitive) {
         // Production must never silently downgrade to the outbox:
         // the caller sees a 503 and no link is written anywhere.
-        throw new ApiError(
-          503,
-          "failed to send email via SMTP — password reset and magic links " +
-            "are unavailable until the mail server is fixed.",
-        );
+        throw new ApiError(503, smtpSendFailedMessage(kind));
       }
       // Dev/test only: a failed SMTP send falls back to the outbox
       // instead of failing the auth request.
     }
   } else if (isProduction && sensitive) {
     // Safety net for callers that forgot the assertSmtpForSensitiveEmail
-    // gate: never write an access-granting link to the outbox in prod.
-    throw new ApiError(
-      503,
-      "email is not configured on this server — password reset and magic links " +
-        "are unavailable in production without SMTP. Set SMTP_HOST (and " +
-        "SMTP_PORT/SMTP_USER/SMTP_PASS) to enable them.",
-    );
+    // gate: never write a sensitive link to the outbox in prod.
+    throw new ApiError(503, smtpNotConfiguredMessage(kind));
   }
   await pool.query(
     "INSERT INTO forge.outbox (project_ref, to_email, subject, body, kind) VALUES ($1,$2,$3,$4,$5)",
@@ -624,13 +659,17 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   // POST /auth/:ref/resend-confirmation {email} — always 200 (no user
   // enumeration). Sends a fresh confirm email when the user exists, is
   // not banned and is not verified yet; the new token invalidates any
-  // previous unused confirm token for that user.
+  // previous unused confirm token for that user. Fase 4 item 6: di
+  // produksi tanpa SMTP ini 503 (gate dicek sebelum lookup, seperti
+  // recover/magic — bahkan untuk email tak dikenal) dan tidak ada token
+  // maupun baris outbox baru yang tercipta.
   app.post(
     "/auth/:ref/resend-confirmation",
     { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } },
     async (req) => {
       const { ref } = req.params as { ref: string };
       await getProjectByRef(ref);
+      assertSmtpForSensitiveEmail("confirm");
       const body = (req.body || {}) as Record<string, unknown>;
       if (isEmail(body.email)) {
         const { rows } = await pool.query(

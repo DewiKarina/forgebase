@@ -56,8 +56,27 @@ import { config } from "./env";
 export const BUS_CHANNEL = "forge_realtime_bus";
 /** Publish payloads bigger than this inline as a history lookup. */
 export const BUS_MAX_INLINE_BYTES = 6500;
-/** A replay answer carries at most this many messages. */
+/** A replay answer carries at most this many messages by default. */
 export const REPLAY_LIMIT = 100;
+/** A replay answer never carries more than this many messages;
+ * a client asking for more is clamped to this (never an error). */
+export const REPLAY_MAX_LIMIT = 1000;
+
+/**
+ * Normalise a client-supplied replay `limit`: non-numeric or
+ * non-integer values fall back to the default (100), values below 1
+ * become 1, values above REPLAY_MAX_LIMIT are clamped to 1000.
+ * The default keeps old clients (which send no `limit`) on exactly
+ * the old behaviour.
+ */
+export function clampReplayLimit(limit: unknown): number {
+  if (typeof limit !== "number" || !Number.isFinite(limit) || !Number.isInteger(limit)) {
+    return REPLAY_LIMIT;
+  }
+  if (limit < 1) return 1;
+  if (limit > REPLAY_MAX_LIMIT) return REPLAY_MAX_LIMIT;
+  return limit;
+}
 /** History rows older than this are pruned (see pruneHistory). */
 export const HISTORY_RETENTION_HOURS = 24;
 /** …and at most this many rows are kept per (project, kind, scope). */

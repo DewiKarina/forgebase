@@ -3,7 +3,7 @@ import * as jwt from "jsonwebtoken";
 import * as net from "net";
 import { pool } from "../db";
 import {
-  requireConsoleUser,
+  requireConsoleUserLive,
   getProjectByRef,
   getConsoleProjectAccess,
   isReadMethod,
@@ -15,6 +15,7 @@ import {
 import {
   badRequest,
   notFound,
+  unauthorized,
   conflict,
   randomKey,
   slugify,
@@ -274,9 +275,9 @@ async function requireProjectWrite(
  *    entry could lock every console user out with no way back. OPTIONS
  *    (CORS preflight) is exempt too: it carries no credentials.
  * 2. Org roles for console-JWT callers (6.11): most console routes call
- *    the synchronous requireConsoleUser(), which cannot await a DB lookup,
- *    so membership is enforced here instead (requireProjectAccess in
- *    auth.ts enforces the same rule for the routes that use it).
+ *    requireConsoleUserLive(), and membership is enforced here as well
+ *    (requireProjectAccess in auth.ts enforces the same rule for the
+ *    routes that use it).
  *    A non-member console user gets 404; an org viewer attempting a write
  *    gets 403. Requests with an API key, an end-user JWT, a
  *    management token, or no/invalid credentials are left alone —
@@ -284,6 +285,11 @@ async function requireProjectWrite(
  *    the project ref rides in the request body (POST /api/v1/sql,
  *    POST /api/v1/saved-queries) — a viewer may only run read-only
  *    SQL through the SQL editor.
+ *    Fase 4 item 4: a banned console account is also rejected here
+ *    (401 "account is disabled") — the hook runs before every
+ *    project-scoped route, so a banned console JWT stops working on
+ *    data-plane routes too (requireProjectAccess itself does not
+ *    check the ban for console JWTs; requireConsoleProject does).
  * 3. IP allowlist (6.3): project-scoped requests from an IP outside
 /**
  * Console-JWT org access for one project ref. Requests with an API
@@ -308,6 +314,15 @@ async function enforceConsoleAccess(
     return; // not a console JWT — the route's own auth decides
   }
   if (!payload.sub) return;
+  // Fase 4 item 4: akun console yang di-ban langsung ditolak 401 di
+  // sini (sebelum cek keanggotaan) — token JWT 15 menit tidak lagi
+  // lolos di route ber-ref proyek mana pun.
+  const { rows: banRows } = await pool.query(
+    "SELECT banned FROM forge.console_users WHERE id = $1",
+    [String(payload.sub)],
+  );
+  if (banRows.length === 0 || banRows[0].banned)
+    throw unauthorized("account is disabled");
   const access = await getConsoleProjectAccess(String(payload.sub), ref);
   if (access === null) throw notFound("project not found");
   if (access === "org-viewer" && !viewerWriteAllowed) throw viewerWriteForbidden();
@@ -394,7 +409,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // GET /api/v1/instance (user) — the instance's public domain
   // (DOMAIN env), whether HTTPS is forced, and the MCP endpoint.
   app.get("/api/v1/instance", async (req) => {
-    requireConsoleUser(req);
+    await requireConsoleUserLive(req);
     return {
       service: "forgebase",
       version: "0.1.0",
@@ -408,7 +423,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // POST /api/v1/organizations (user) {name} -> org; the creator
   // becomes its owner member.
   app.post("/api/v1/organizations", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const body = (req.body || {}) as Record<string, unknown>;
     if (typeof body.name !== "string" || !body.name.trim())
       throw badRequest("name required");
@@ -451,7 +466,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // GET /api/v1/organizations (user) — orgs the user owns or belongs to.
   app.get("/api/v1/organizations", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { rows } = await pool.query(
       `SELECT o.id, o.name, o.slug, o.owner_id, o.created_at, m.role,
               (SELECT count(*)::int FROM forge.projects p WHERE p.org_id = o.id) AS project_count
@@ -465,7 +480,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // GET /api/v1/organizations/:id (org member) — org + members + projects.
   app.get("/api/v1/organizations/:id", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     await requireOrgMember(user, id);
     const org = await getOrgById(id);
@@ -484,7 +499,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // GET /api/v1/organizations/:id/members (org member)
   app.get("/api/v1/organizations/:id/members", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     await requireOrgMember(user, id);
     const { rows } = await pool.query(
@@ -500,7 +515,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // the member must be an EXISTING console user (looked up by email). There
   // are no invites to nonexistent users.
   app.post("/api/v1/organizations/:id/members", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     await requireOrgOwner(user, id);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -539,7 +554,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // PATCH /api/v1/organizations/:id/members/:memberId (org owner) {role}
   app.patch("/api/v1/organizations/:id/members/:memberId", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id, memberId } = req.params as { id: string; memberId: string };
     await requireOrgOwner(user, id);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -566,7 +581,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // DELETE /api/v1/organizations/:id/members/:memberId (org owner) —
   // the owner member cannot be removed.
   app.delete("/api/v1/organizations/:id/members/:memberId", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id, memberId } = req.params as { id: string; memberId: string };
     await requireOrgOwner(user, id);
     if (!isUuid(memberId)) throw notFound("member not found");
@@ -586,7 +601,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // GET /api/v1/organizations/:id/projects (org member)
   app.get("/api/v1/organizations/:id/projects", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     await requireOrgMember(user, id);
     const { rows } = await pool.query(
@@ -600,7 +615,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // its projects become single-owner projects again (org_id NULL via
   // ON DELETE SET NULL). Non-members get 404, members get 403.
   app.delete("/api/v1/organizations/:id", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     const org = await getOrgById(id);
     if (org.owner_id !== user.id) {
@@ -621,7 +636,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // org (a viewer member would lock themselves out of their own
   // project, so that is refused).
   app.post("/api/v1/projects/:ref/transfer", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { ref } = req.params as { ref: string };
     const body = (req.body || {}) as Record<string, unknown>;
     const orgId = body.org_id === null ? null : body.org_id;
@@ -656,7 +671,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // when GET /projects/:ref 404s (that endpoint still requires
   // ownership — see SPEC.md).
   app.get("/api/v1/org-projects/:ref", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { ref } = req.params as { ref: string };
     const access = await requireProjectRead(user, ref);
     const { rows } = await pool.query(
@@ -681,7 +696,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
   // ---- 6.3 IP allowlist ---------------------------------------------------
   // GET /api/v1/:ref/ip-allowlist (any project access, incl. viewer)
   app.get("/api/v1/:ref/ip-allowlist", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { ref } = req.params as { ref: string };
     await requireProjectRead(user, ref);
     const { rows } = await pool.query(
@@ -693,7 +708,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // POST /api/v1/:ref/ip-allowlist (project write access) {cidr}
   app.post("/api/v1/:ref/ip-allowlist", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { ref } = req.params as { ref: string };
     await requireProjectWrite(user, ref);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -716,7 +731,7 @@ export function registerPlatformBRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/:ref/ip-allowlist/:id (project write access)
   app.delete("/api/v1/:ref/ip-allowlist/:id", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { ref, id } = req.params as { ref: string; id: string };
     await requireProjectWrite(user, ref);
     if (!isUuid(id)) throw notFound("allowlist entry not found");
@@ -826,7 +841,7 @@ async function authenticateMcp(req: FastifyRequest): Promise<McpCaller> {
   const auth = req.headers.authorization || "";
   if (/^Bearer\s+/.test(auth)) {
     try {
-      return { kind: "console", user: requireConsoleUser(req) };
+      return { kind: "console", user: await requireConsoleUserLive(req) };
     } catch {
       // fall through to management token
     }

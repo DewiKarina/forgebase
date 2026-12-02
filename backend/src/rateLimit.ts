@@ -1,6 +1,7 @@
 import * as jwt from "jsonwebtoken";
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { config } from "./env";
+import { pool } from "./db";
 import { getCachedProjectSettings, normalizeOrigin } from "./routes/projectSettings";
 
 /**
@@ -32,11 +33,27 @@ import { getCachedProjectSettings, normalizeOrigin } from "./routes/projectSetti
  *    plafon jauh lebih tinggi (RATE_LIMIT_GLOBAL, default 5000/menit/IP).
  *    Limit auth (RATE_LIMIT_AUTH) tidak berubah.
  *
- * Keterbatasan yang dicatat: ember per proyek ini in-memory per proses
- * (sama seperti default @fastify/rate-limit). Pada deploy multi-proses
- * / multi-instance, tiap proses menegakkan batasnya sendiri — untuk
- * penegakan global yang ketat dibutuhkan store bersama (mis. Redis).
+ * Keterbatasan lama (diperbaiki Fase 4 item 1): ember per proyek ini
+ * in-memory per proses (sama seperti default @fastify/rate-limit).
+ * Pada deploy multi-proses / multi-instance, tiap proses menegakkan
+ * batasnya sendiri — untuk penegakan global yang ketat dibutuhkan
+ * store bersama (mis. Redis).
  * Jendela dihitung per menit kalender-bergulir 60 detik per proyek.
+ *
+ * Fase 4 item 1 — store bersama TANPA service baru berbayar: ember
+ * per proyek kini disimpan di Postgres (tabel forge.project_rate_limits,
+ * migrasi 026), dinaikkan dengan satu statement atomik
+ * (INSERT ... ON CONFLICT DO UPDATE) di checkProjectLimitDb() — dua
+ * proses server / replica dengan DB yang sama berbagi counter yang
+ * sama. Batas dan jendela SAMA seperti perilaku in-memory lama
+ * (fixed window 60 detik, dimulai dari request pertama; batas dari
+ * pengaturan proyek `rate_limit_per_minute` atau default instance).
+ * Bila query DB gagal (DB down / tabel belum ada), enforceProjectRateLimit
+ * fallback ke ember in-memory lama (checkProjectLimit, best effort)
+ * dan mencatat error ke log — server TIDAK PERNAH mati karena store
+ * rate limit gagal. Catatan: saat fallback aktif, hitungan in-memory
+ * dan DB bisa berbeda sementara (fallback tidak menulis ke DB);
+ * begitu DB pulih, hitungan DB yang berlaku lagi.
  */
 
 /** Project ref dari path data-plane / console yang memakai :ref. */
@@ -115,7 +132,7 @@ export async function isOriginAllowed(
 }
 
 // ---------------------------------------------------------------------------
-// Per-project rate limit (in-memory)
+// Per-project rate limit — Postgres store (Fase 4 item 1) + in-memory fallback
 // ---------------------------------------------------------------------------
 
 interface Bucket {
@@ -125,6 +142,44 @@ interface Bucket {
 
 const buckets = new Map<string, Bucket>();
 const WINDOW_MS = 60_000;
+
+/**
+ * Cek + catat satu request untuk proyek `ref` di Postgres (store
+ * bersama lintas replica). Satu statement atomik: baris dibuat bila
+ * belum ada; bila jendela lama sudah lewat 60 detik, jendela baru
+ * dimulai (count kembali 1), bila belum, count naik 1. Semantiknya
+ * sama persis dengan checkProjectLimit() di bawah — fixed window
+ * 60 detik yang dimulai dari request pertama.
+ */
+export async function checkProjectLimitDb(
+  ref: string,
+  limit: number,
+  now = Date.now(),
+): Promise<LimitCheck> {
+  const { rows } = await pool.query(
+    `INSERT INTO forge.project_rate_limits (project_ref, window_start_ms, count)
+     VALUES ($1, $2, 1)
+     ON CONFLICT (project_ref) DO UPDATE SET
+       window_start_ms = CASE
+         WHEN $2 - forge.project_rate_limits.window_start_ms >= $3 THEN $2
+         ELSE forge.project_rate_limits.window_start_ms END,
+       count = CASE
+         WHEN $2 - forge.project_rate_limits.window_start_ms >= $3 THEN 1
+         ELSE forge.project_rate_limits.count + 1 END
+     RETURNING window_start_ms, count`,
+    [ref, now, WINDOW_MS],
+  );
+  const row = rows[0];
+  const windowStart = Number(row.window_start_ms);
+  const count = Number(row.count);
+  const resetMs = Math.max(0, windowStart + WINDOW_MS - now);
+  return {
+    allowed: count <= limit,
+    limit,
+    remaining: Math.max(0, limit - count),
+    resetMs,
+  };
+}
 
 /** Batas per proyek yang berlaku: pengaturan proyek, atau default instance. */
 export async function projectRateLimit(ref: string): Promise<number> {
@@ -164,7 +219,7 @@ export function checkProjectLimit(ref: string, limit: number, now = Date.now()):
   };
 }
 
-/** Hanya untuk tes: kosongkan semua ember. */
+/** Hanya untuk tes: kosongkan semua ember in-memory (fallback). */
 export function resetProjectLimits(): void {
   buckets.clear();
 }
@@ -197,6 +252,9 @@ export function isProjectDataPlaneRequest(req: FastifyRequest): boolean {
  * supaya klien bisa backoff. Gagal baca settings TIDAK PERNAH
  * menggagalkan request (fail open ke default instance) — kecuali
  * bila limitnya sendiri tidak bisa ditentukan, pakai default.
+ * Store utama adalah Postgres (checkProjectLimitDb, lintas replica);
+ * bila store DB error, fallback ke ember in-memory (best effort)
+ * dan request tetap diproses — server tidak mati karena rate limit.
  */
 export async function enforceProjectRateLimit(
   req: FastifyRequest,
@@ -211,7 +269,20 @@ export async function enforceProjectRateLimit(
   } catch {
     limit = config.rateLimitProject > 0 ? config.rateLimitProject : 1000000;
   }
-  const check = checkProjectLimit(ref, limit);
+  let check: LimitCheck;
+  try {
+    check = await checkProjectLimitDb(ref, limit);
+  } catch (err) {
+    // Store DB gagal (DB down / tabel belum ada): fallback ke ember
+    // in-memory supaya server tetap jalan. Hitungan fallback dan DB
+    // bisa berbeda sementara — begitu DB pulih, hitungan DB berlaku.
+    // eslint-disable-next-line no-console
+    console.error(
+      "[forgebase] project rate limit DB store failed, falling back to in-memory:",
+      err,
+    );
+    check = checkProjectLimit(ref, limit);
+  }
   reply.header("X-RateLimit-Limit", String(check.limit));
   reply.header("X-RateLimit-Remaining", String(check.remaining));
   reply.header("X-RateLimit-Reset", String(Math.ceil(check.resetMs / 1000)));

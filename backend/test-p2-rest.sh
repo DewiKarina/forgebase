@@ -103,6 +103,46 @@ check "or 1 suku tetap jalan" "[ \"$(count_of "$R")\" = 1 ]"
 R=$(curl -s -G "$BASE/api/v1/$REF/tables/books" -H "apikey: $APIKEY" --data-urlencode 'or=(title.eq.Bab 1,kolom_x.eq.1)' -w '\n%{http_code}')
 check "or kolom tak dikenal -> 400" "[ \"$(code_of "$R")\" = 400 ]"
 
+echo "== 5b. Prefix not. ala PostgREST (Fase 4 item 3) =="
+R=$(get "/api/v1/$REF/tables/books?title=not.eq.Bab%201" -H "apikey: $APIKEY")
+check "not.eq -> 3" "[ \"$(count_of "$R")\" = 3 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.gt.1000" -H "apikey: $APIKEY")
+check "not.gt -> 2 (800, 500)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.gte.1200" -H "apikey: $APIKEY")
+check "not.gte -> 2 (800, 500)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.lt.800" -H "apikey: $APIKEY")
+check "not.lt -> 3 (1200, 800, 2000)" "[ \"$(count_of "$R")\" = 3 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.lte.800" -H "apikey: $APIKEY")
+check "not.lte -> 2 (1200, 2000)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.ne.1200" -H "apikey: $APIKEY")
+check "not.ne -> 1 (hanya 1200)" "[ \"$(count_of "$R")\" = 1 ]"
+R=$(get "/api/v1/$REF/tables/books?word_count=not.in.(500,800)" -H "apikey: $APIKEY")
+check "not.in.(500,800) -> 2 (1200, 2000)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?note=not.is.null" -H "apikey: $APIKEY")
+check "not.is.null -> 2 (ada note)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?published=not.is.true" -H "apikey: $APIKEY")
+check "not.is.true -> 1" "[ \"$(count_of "$R")\" = 1 ]"
+R=$(get "/api/v1/$REF/tables/books?title=not.like.Bab%25" -H "apikey: $APIKEY")
+check "not.like.Bab% -> 2 (bab 3, Epilog)" "[ \"$(count_of "$R")\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?title=not.ilike.bab%25" -H "apikey: $APIKEY")
+check "not.ilike.bab% -> 1 (Epilog)" "[ \"$(count_of "$R")\" = 1 ]"
+R=$(curl -s -G "$BASE/api/v1/$REF/tables/books" -H "apikey: $APIKEY" --data-urlencode 'or=(title.not.eq.Bab 1,word_count.eq.500)')
+check "or(title.not.eq, wc.eq.500) -> Bab 2, Epilog, bab 3" "[ \"$(titles_of "$R")\" = \"Bab 2,Epilog,bab 3,\" ]"
+R=$(curl -s -G "$BASE/api/v1/$REF/tables/books" -H "apikey: $APIKEY" --data-urlencode 'word_count=not.gt.1000' --data-urlencode 'not=(title.eq.Bab 2)')
+check "not. + not(...) bersama -> 1 (bab 3)" "[ \"$(count_of "$R")\" = 1 ]"
+R=$(get_code "/api/v1/$REF/tables/books?title=not.foo.1" -H "apikey: $APIKEY")
+check "not.foo (op tak dikenal) -> 400" "[ \"$(code_of "$R")\" = 400 ]"
+R=$(get_code "/api/v1/$REF/tables/books?title=not." -H "apikey: $APIKEY")
+check "not. tanpa op -> 400" "[ \"$(code_of "$R")\" = 400 ]"
+R=$(get_code "/api/v1/$REF/tables/books?title=not.not.eq.1" -H "apikey: $APIKEY")
+check "not.not.eq (negasi ganda) -> 400" "[ \"$(code_of "$R")\" = 400 ]"
+R=$(get_code "/api/v1/$REF/tables/books?word_count=not.gt.abc" -H "apikey: $APIKEY")
+check "not.gt.abc (nilai invalid tetap divalidasi) -> 400" "[ \"$(code_of "$R")\" = 400 ]"
+R=$(curl -s "$BASE/api/v1/$REF/tables/books?word_count=not.gt.1000" -H "apikey: $APIKEY" -X PATCH -H 'Content-Type: application/json' -d '{"note":"patched-not"}')
+check "PATCH word_count=not.gt.1000 -> 2 baris" "[ \"$(echo "$R" | jq -r 'length')\" = 2 ]"
+R=$(get "/api/v1/$REF/tables/books?note=eq.patched-not" -H "apikey: $APIKEY")
+check "PATCH not. terverifikasi (note=patched-not -> 2)" "[ \"$(count_of "$R")\" = 2 ]"
+
 echo "== 6. Embed relasi =="
 R=$(get "/api/v1/$REF/tables/books?embed=authors&order=word_count.asc" -H "apikey: $APIKEY")
 check "embed=authors: baris pertama nested Tolkien" "[ \"$(echo "$R" | jq -r '.data[0].authors.name')\" = Tolkien ]"

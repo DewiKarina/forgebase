@@ -12,9 +12,11 @@ import { badRequest, isValidIdent } from "./util";
  * Fase 3 item 18 — audit trail perubahan DATA end-user.
  *
  * Beda dengan forge.audit_log (routes/audit.ts, aksi console): modul ini
- * mencatat baca/tulis data end-user lewat auto REST (routes/tables.ts):
- * insert/update/delete per baris dengan nilai sebelum/sesudah, dan baca
- * secara ringkas (jumlah baris + filter, TANPA isi baris).
+ * mencatat baca/tulis data end-user lewat auto REST (routes/tables.ts),
+ * batch (routes/batch.ts) dan pemanggilan RPC (routes/dbExtras.ts):
+ * insert/update/delete per baris dengan nilai sebelum/sesudah, baca
+ * secara ringkas (jumlah baris + filter, TANPA isi baris), dan RPC
+ * sebagai satu baris invokasi (lihat DataAuditAction "rpc").
  *
  * Format audit & batas payload:
  * - before/after: satu baris penuh (kolom date sudah dinormalisasi ke
@@ -26,6 +28,17 @@ import { badRequest, isValidIdent } from "./util";
  * - read: satu baris audit per request GET (bukan per baris hasil),
  *   dengan row_count = total baris yang cocok (count) dan filter =
  *   query string (dipotong 1000 karakter). Isi baris tidak disimpan.
+ * - rpc (Fase 4 item 5): satu baris audit per pemanggilan RPC yang
+ *   berhasil, dengan table_name = nama fungsi, filter = argumen JSON
+ *   (dipotong 1000 karakter), row_count = jumlah baris yang
+ *   dikembalikan (null untuk fungsi void). BATASAN JUJUR: isi fungsi
+ *   RPC adalah SQL arbitrer — baris tabel yang diubah DI DALAM fungsi
+ *   tidak bisa ditentukan dengan pasti, jadi tidak ada baris audit
+ *   insert/update/delete per baris untuk efek samping RPC; yang
+ *   tercatat hanya invokasinya (fungsi, argumen, aktor, jumlah baris
+ *   hasil). Siapa pun yang butuh audit per baris atas efek RPC harus
+ *   memakai jalur REST/batch, atau menulis fungsi yang mengembalikan
+ *   baris yang diubah.
  * - actor: anon | authenticated (user:<uuid>) | service (api key
  *   proyek) | console (JWT console yang memanggil data-plane).
  *
@@ -47,7 +60,7 @@ export interface DataAuditActor {
   email: string | null;
 }
 
-export type DataAuditAction = "read" | "insert" | "update" | "delete";
+export type DataAuditAction = "read" | "insert" | "update" | "delete" | "rpc";
 
 export interface DataAuditEntry {
   projectRef: string;
@@ -58,9 +71,11 @@ export interface DataAuditEntry {
   rowId?: string | null;
   before?: Record<string, unknown> | null;
   after?: Record<string, unknown> | null;
-  /** Total baris yang cocok, hanya untuk baca. */
+  /** Total baris yang cocok, hanya untuk baca. Untuk rpc: jumlah baris
+   * yang dikembalikan fungsi (null untuk fungsi void). */
   rowCount?: number | null;
-  /** Query string mentah (?a=eq.1&...), hanya untuk baca. */
+  /** Query string mentah (?a=eq.1&...), hanya untuk baca. Untuk rpc:
+   * argumen pemanggilan sebagai JSON (dipotong 1000 karakter). */
   filter?: string | null;
 }
 
@@ -148,8 +163,9 @@ export function registerDataAuditRoutes(app: FastifyInstance): void {
   // perubahan data end-user untuk satu proyek. Hanya pemilik proyek /
   // anggota org-nya (requireConsoleProject: non-member -> 404, tanpa
   // token -> 401, viewer org boleh baca karena ini GET).
-  // Filter: ?table= &action=read|insert|update|delete &actor_type=
+  // Filter: ?table= &action=read|insert|update|delete|rpc &actor_type=
   // &actor=<id atau email, cocok persis> &row_id=. Urutan terbaru dulu.
+  // Untuk action=rpc, table_name adalah nama fungsi RPC-nya.
   app.get("/api/v1/:ref/data-audit", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
@@ -167,7 +183,7 @@ export function registerDataAuditRoutes(app: FastifyInstance): void {
       where.push(`table_name = $${params.length}`);
     }
     if (typeof q.action === "string" && q.action) {
-      if (!["read", "insert", "update", "delete"].includes(q.action))
+      if (!["read", "insert", "update", "delete", "rpc"].includes(q.action))
         throw badRequest(`invalid action filter: ${q.action}`);
       params.push(q.action);
       where.push(`action = $${params.length}`);

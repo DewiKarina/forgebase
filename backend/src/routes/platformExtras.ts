@@ -5,7 +5,7 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { pool } from "../db";
-import { requireConsoleUser, requireConsoleProject } from "../auth";
+import { requireConsoleUserLive, requireConsoleProject } from "../auth";
 import {
   badRequest,
   notFound,
@@ -656,7 +656,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
   // POST /api/v1/management-tokens (console JWT) — the token is returned
   // ONCE here and never again; only its SHA-256 hash is stored.
   app.post("/api/v1/management-tokens", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const body = (req.body || {}) as Record<string, unknown>;
     if (typeof body.name !== "string" || !body.name.trim())
       throw badRequest("name required");
@@ -674,7 +674,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
 
   // GET /api/v1/management-tokens (console JWT) — hashes are never returned.
   app.get("/api/v1/management-tokens", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { rows } = await pool.query(
       `SELECT id, name, token_prefix, created_at, last_used_at, revoked_at
          FROM forge.management_tokens WHERE console_user_id = $1 ORDER BY created_at DESC`,
@@ -685,7 +685,7 @@ export function registerPlatformExtrasRoutes(app: FastifyInstance): void {
 
   // DELETE /api/v1/management-tokens/:id (console JWT) — revoke.
   app.delete("/api/v1/management-tokens/:id", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { id } = req.params as { id: string };
     const { rows } = await pool.query(
       `UPDATE forge.management_tokens SET revoked_at = now()

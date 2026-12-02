@@ -242,7 +242,7 @@ check "revoke unknown refresh token -> 401" 401 "$(code_of "$OUT")"
 # expires_at in the past) and prove the endpoint rejects it.
 EXPIRED_RAW="expired-refresh-$(date +%s)"
 EXPIRED_HASH=$(printf '%s' "$EXPIRED_RAW" | sha256sum | cut -d' ' -f1)
-PSQL="psql -h /var/run/postgresql -U root -d forgebase_p2_auth -v ON_ERROR_STOP=1 -q -t -c"
+PSQL="psql $DATABASE_URL -v ON_ERROR_STOP=1 -q -t -c"
 $PSQL "INSERT INTO forge.user_refresh_tokens (project_ref, user_id, token_hash, expires_at)
        VALUES ('$REF', '$USER_ID', '$EXPIRED_HASH', now() - interval '1 hour')" \
   >/dev/null 2>&1 || { echo "FAIL: could not seed expired refresh token"; FAIL=$((FAIL+1)); }

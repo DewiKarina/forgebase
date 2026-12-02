@@ -5,7 +5,7 @@ import type { Server } from "http";
 import { startListener, pool } from "./db";
 import {
   INSTANCE_ID,
-  REPLAY_LIMIT,
+  clampReplayLimit,
   fetchHistory,
   fetchHistoryById,
   pruneHistory,
@@ -100,16 +100,24 @@ import {
  * in forge.realtime_history (migration 023) and carries a global
  * sequence number, `seq`, on the wire. A client that reconnects
  * remembers the highest `seq` it saw per scope and asks for the rest:
- *   -> {"type":"replay","project","table"|"channel","since":<seq>}
+ *   -> {"type":"replay","project","table"|"channel","since":<seq>,
+ *       "limit":<n, optional>}
  *   <- {"type":"replay","project","table"|"channel","since":<seq>,
- *       "messages":[{...original change/broadcast with seq...}]}
- * `since` is exclusive, messages are oldest-first, at most 100 per
- * answer. Replay requires the socket to already hold that
- * subscription (table) or membership (channel), and table replays
- * honour the socket's subscribe filters — a replay never leaks rows
- * the live subscription would have filtered out. Live messages that
- * arrive twice (e.g. a replay overlapping a live delivery) carry the
- * same `seq`, so the SDK drops the second copy.
+ *       "messages":[{...original change/broadcast with seq...}],
+ *       "has_more":<bool>,"next_since":<seq|null>,"limit":<n>}
+ * `since` is exclusive, messages are oldest-first. The page size
+ * defaults to 100 (old clients, which send no `limit`, see exactly
+ * the old behaviour) and is clamped to at most 1000 — a larger ask
+ * never errors, it just comes back as 1000. When `has_more` is true
+ * the client asks again with `since: next_since` (the last seq of
+ * this page) until `has_more` is false; pages never overlap and never
+ * skip a row, because the cursor is the raw history id, taken BEFORE
+ * the subscribe filters thin the page out. Replay requires the socket
+ * to already hold that subscription (table) or membership (channel),
+ * and table replays honour the socket's subscribe filters — a replay
+ * never leaks rows the live subscription would have filtered out.
+ * Live messages that arrive twice (e.g. a replay overlapping a live
+ * delivery) carry the same `seq`, so the SDK drops the second copy.
  *
  * Limits (documented, enforced): 1 MiB max message, 60 broadcast
  * messages per socket per minute, channel names [A-Za-z0-9_:.-]{1,64}.
@@ -122,6 +130,8 @@ interface SubFilter {
   op: string;
   /** For `in`, always an array; for `is`, one of null/not_null/true/false. */
   value: unknown;
+  /** Set by the `not.` prefix in the string form (`col=not.eq.1`). */
+  negated?: boolean;
 }
 
 interface Sub {
@@ -278,8 +288,14 @@ function likeToRegExp(pattern: string, caseInsensitive: boolean): RegExp {
   return new RegExp(src, caseInsensitive ? "i" : "");
 }
 
-/** One subscribe-filter comparison against a row value. */
+/** One subscribe-filter comparison against a row value. A filter
+ * parsed from the `not.` string form is negated as a whole. */
 function matchesOneFilter(rowVal: unknown, f: SubFilter): boolean {
+  const ok = matchesOneFilterInner(rowVal, f);
+  return f.negated ? !ok : ok;
+}
+
+function matchesOneFilterInner(rowVal: unknown, f: SubFilter): boolean {
   const v = rowVal instanceof Date ? rowVal.toISOString() : rowVal;
   if (f.op === "is") {
     if (f.value === "null") return v === null || v === undefined;
@@ -336,6 +352,28 @@ function compareValues(a: unknown, b: unknown): number | null {
   return null;
 }
 
+/**
+ * Slice one replay page out of the rows just fetched. The caller
+ * fetches `limit + 1` rows, so `rows.length > limit` means there is
+ * another page. The cursor is the id of the last row ON THE PAGE —
+ * the raw history id, taken BEFORE any subscribe filter thins the
+ * page out — so a filtered page still advances the cursor past every
+ * row it looked at, and the next page can neither repeat nor skip
+ * a row.
+ */
+function pageHistory<T extends { id: number }>(
+  rows: T[],
+  limit: number,
+): { page: T[]; hasMore: boolean; nextSince: number | null } {
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  return {
+    page,
+    hasMore,
+    nextSince: page.length > 0 ? page[page.length - 1].id : null,
+  };
+}
+
 /** True when the change's row passes every subscribe filter (AND).
  * INSERT/UPDATE test `row`, DELETE tests `old_row`. */
 function matchesSubFilters(filters: SubFilter[], change: ChangeEvent): boolean {
@@ -364,8 +402,10 @@ async function getFilterDefs(ref: string, table: string): Promise<Map<string, Co
  * Parse the `filter` field of a subscribe message into validated
  * SubFilters. Accepts one filter or an array of filters (AND), each
  * either an object {"column","op","value"} or a string
- * "column=op.value". Columns are checked against the table registry
- * and values against the column type, exactly like REST filters.
+ * "column=op.value" (the `not.` prefix is accepted too:
+ * "column=not.op.value" negates the comparison, like REST).
+ * Columns are checked against the table registry and values against
+ * the column type, exactly like REST filters.
  */
 async function parseSubscribeFilters(
   ref: string,
@@ -382,6 +422,7 @@ async function parseSubscribeFilters(
     let column: unknown;
     let op: unknown;
     let value: unknown;
+    let negated = false;
     if (typeof item === "string") {
       const eq = item.indexOf("=");
       if (eq === -1) throw badRequest(`invalid subscribe filter: ${item}`);
@@ -389,6 +430,10 @@ async function parseSubscribeFilters(
       const parsed = parseFilter(item.slice(eq + 1));
       op = parsed.op;
       value = parsed.value;
+      // The `not.` prefix (same as REST `?col=not.<op>.<val>`) negates
+      // the whole comparison; carried on the filter, applied in
+      // matchesOneFilter.
+      negated = parsed.negated;
     } else if (item && typeof item === "object" && !Array.isArray(item)) {
       const obj = item as Record<string, unknown>;
       column = obj.column;
@@ -410,18 +455,18 @@ async function parseSubscribeFilters(
           : null;
       if (!arr) throw badRequest("in filter value must be an array or a comma-separated string");
       for (const el of arr) validateFilterValue(col, "eq", String(el));
-      out.push({ column, op, value: arr });
+      out.push({ column, op, value: arr, ...(negated ? { negated: true } : {}) });
     } else if (op === "is") {
       if (typeof value !== "string") throw badRequest("is filter value must be a string");
       validateFilterValue(col, "is", value);
-      out.push({ column, op, value });
+      out.push({ column, op, value, ...(negated ? { negated: true } : {}) });
     } else if (value === null) {
       if (op !== "eq" && op !== "ne")
         throw badRequest("null filter value is only valid with eq/ne");
-      out.push({ column, op, value: null });
+      out.push({ column, op, value: null, ...(negated ? { negated: true } : {}) });
     } else {
       validateFilterValue(col, op, String(value));
-      out.push({ column, op, value });
+      out.push({ column, op, value, ...(negated ? { negated: true } : {}) });
     }
   }
   return out;
@@ -974,14 +1019,18 @@ export function attachRealtime(server: Server): void {
             // Fase 3 item 17: "what did I miss since <seq>?" — for a
             // table the socket must already be subscribed to (with its
             // filters applied), for a channel it must already be a
-            // member. `since` is exclusive; at most REPLAY_LIMIT
-            // messages, oldest first.
+            // member. `since` is exclusive, oldest first, paginated
+            // (Fase 4 item 7): `limit` defaults to 100 and clamps to
+            // 1000; the answer carries `has_more` + `next_since` so
+            // the client can walk the next page with
+            // `since: next_since`.
             const project = String(data.project || "");
             const since = data.since;
             if (!project || typeof since !== "number" || !Number.isInteger(since) || since < 0) {
               send(ws, { type: "error", error: "replay requires project and a non-negative integer since" });
               return;
             }
+            const limit = clampReplayLimit(data.limit);
             const { role } = await verifyProjectToken(project, data.token);
             void role;
             if (typeof data.table === "string" && data.table) {
@@ -997,8 +1046,11 @@ export function attachRealtime(server: Server): void {
                 send(ws, { type: "error", error: "replay requires subscribing to the table first" });
                 return;
               }
-              const rows = await fetchHistory(project, "change", table, since, REPLAY_LIMIT);
-              const messages = rows
+              // Fetch one row past the page: that extra row is the
+              // has_more signal, it is never sent itself.
+              const rows = await fetchHistory(project, "change", table, since, limit + 1);
+              const { page, hasMore, nextSince } = pageHistory(rows, limit);
+              const messages = page
                 .map((r) => {
                   const p = r.payload as {
                     event?: string;
@@ -1027,7 +1079,7 @@ export function attachRealtime(server: Server): void {
                     old_row: m.old_row,
                   }),
                 );
-              send(ws, { type: "replay", project, table, since, messages });
+              send(ws, { type: "replay", project, table, since, messages, has_more: hasMore, next_since: nextSince, limit });
               return;
             }
             if (typeof data.channel === "string" && data.channel) {
@@ -1043,8 +1095,9 @@ export function attachRealtime(server: Server): void {
                 send(ws, { type: "error", error: "replay requires joining the channel first" });
                 return;
               }
-              const rows = await fetchHistory(project, "broadcast", channel, since, REPLAY_LIMIT);
-              const messages = rows.map((r) => {
+              const rows = await fetchHistory(project, "broadcast", channel, since, limit + 1);
+              const { page, hasMore, nextSince } = pageHistory(rows, limit);
+              const messages = page.map((r) => {
                 const p = r.payload as { event?: string; payload?: unknown; from?: string };
                 return {
                   type: "broadcast",
@@ -1055,7 +1108,7 @@ export function attachRealtime(server: Server): void {
                   seq: r.id,
                 };
               });
-              send(ws, { type: "replay", project, channel, since, messages });
+              send(ws, { type: "replay", project, channel, since, messages, has_more: hasMore, next_since: nextSince, limit });
               return;
             }
             send(ws, { type: "error", error: "replay requires table or channel" });

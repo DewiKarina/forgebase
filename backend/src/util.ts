@@ -346,11 +346,14 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
 /** Parse a query filter value `eq.<val>` (also ne/gt/gte/lt/lte/like/
  * ilike/in/is). `in` takes a comma list (`in.(a,b)` is also accepted by
  * the logic parser — the parens are stripped there); `is` takes one of
- * null/not_null/true/false. */
-export function parseFilter(raw: string): { op: string; value: string } {
-  const m = raw.match(/^(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s);
+ * null/not_null/true/false. A `not.` prefix negates the whole filter
+ * (PostgREST style: `?col=not.eq.<val>` means `NOT (col = <val>)`),
+ * for every operator including `in` and `is` (`not.is.null` is
+ * `IS NOT NULL`); `not.not.<op>` is rejected. */
+export function parseFilter(raw: string): { op: string; value: string; negated: boolean } {
+  const m = raw.match(/^(not\.)?(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s);
   if (!m) throw badRequest(`invalid filter value: ${raw}`);
-  return { op: m[1], value: m[2] };
+  return { op: m[2], value: m[3], negated: m[1] === "not." };
 }
 
 export const OP_SQL: Record<string, string> = {
@@ -454,9 +457,11 @@ function splitTopLevel(s: string): string[] {
  * Parse a PostgREST-style logic expression into a parameterized SQL
  * fragment: `or(a.eq.1,b.eq.2)`, `and(a.gt.1,a.lt.9)`, `not(a.eq.1)`,
  * nested arbitrarily (`or(and(...),not(...))`). Leaf terms are
- * `<col>.<op>.<val>` with any operator from FILTER_OPS. Column names
- * are checked against `filterDefs`, values are validated and bound as
- * parameters — the expression grammar admits no raw SQL.
+ * `<col>.<op>.<val>` with any operator from FILTER_OPS, optionally
+ * prefixed with `not.` (`or(a.not.eq.1,b.eq.2)` — the same negation
+ * as the plain `?col=not.<op>.<val>` form). Column names are checked
+ * against `filterDefs`, values are validated and bound as parameters
+ * — the expression grammar admits no raw SQL.
  */
 export function logicFilterSql(
   expr: string,
@@ -477,12 +482,13 @@ export function logicFilterSql(
     return `(${terms.map((t) => logicFilterSql(t, filterDefs, params)).join(joiner)})`;
   }
   const leaf = trimmed.match(
-    /^([a-z0-9_]+)\.(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s,
+    /^([a-z0-9_]+)\.(not\.)?(eq|ne|gt|gte|lt|lte|like|ilike|in|is)\.(.*)$/s,
   );
   if (!leaf) throw badRequest(`invalid filter expression: ${trimmed}`);
   const col = filterDefs.get(leaf[1]);
   if (!col) throw badRequest(`unknown filter column: ${leaf[1]}`);
-  return columnFilterSql(col, leaf[2], leaf[3], params);
+  const sql = columnFilterSql(col, leaf[3], leaf[4], params);
+  return leaf[2] === "not." ? `NOT (${sql})` : sql;
 }
 
 /** Query-param keys that are never column filters. */
@@ -491,7 +497,8 @@ export const NON_FILTER_KEYS = ["limit", "offset", "order", "select", "search"];
 /**
  * Turn every filter-bearing query param into SQL fragments, appending
  * bound parameters to `params`. Handles both plain `<col>=<op>.<val>`
- * params and the logic params `or`/`and`/`not` (see logicFilterSql).
+ * params (including the negated `?col=not.<op>.<val>` form) and the
+ * logic params `or`/`and`/`not` (see logicFilterSql).
  * `skipKeys` adds caller-specific non-filter params (e.g. `embed`).
  */
 export function appendQueryFilters(
@@ -519,8 +526,13 @@ export function appendQueryFilters(
       continue;
     }
     if (!filterDefs.has(key)) throw badRequest(`unknown filter column: ${key}`);
-    const { op, value } = parseFilter(raw);
-    where.push(columnFilterSql(filterDefs.get(key)!, op, value, params));
+    const { op, value, negated } = parseFilter(raw);
+    const sql = columnFilterSql(filterDefs.get(key)!, op, value, params);
+    // `?col=not.<op>.<val>` (PostgREST prefix): negate the whole
+    // comparison, including `in`/`is` — `not.is.null` is IS NOT NULL.
+    // Validation inside columnFilterSql still runs first, so an
+    // invalid value under `not.` is a 400 like any other bad filter.
+    where.push(negated ? `NOT (${sql})` : sql);
   }
   return where;
 }

@@ -2,6 +2,10 @@
 # ForgeBase Fase 3 item 18 — E2E test: audit trail data end-user +
 # tipe kolom baru (numeric / date / bigint).
 #
+# Fase 4 item 5 — bagian 10 (batch) + 11 (RPC): audit trail yang sama
+# untuk penulisan batch (per baris, before/after, rollback tanpa jejak)
+# dan invokasi RPC (action=rpc, beserta batasan efek sampingnya).
+#
 # Men-start SATU server terhadap Postgres lokal (DB di bawah):
 #   - server utama :3118 (npx tsx src/index.ts) — REST + tulis audit
 #     + GET /api/v1/:ref/data-audit (hook registerDataAuditRoutes
@@ -62,6 +66,8 @@ for i in $(seq 1 30); do
 done
 note "server utama naik"
 check "migrasi 024 tercatat" "[ \"$(psqlq "SELECT count(*) FROM forge.schema_migrations WHERE name='024_audit_trail.sql'")\" = 1 ]"
+check "migrasi 027 tercatat (aksi rpc)" "[ \"$(psqlq "SELECT count(*) FROM forge.schema_migrations WHERE name='027_audit_trail_rpc_action.sql'")\" = 1 ]"
+check "CHECK action data_audit_log memuat rpc" "psqlq \"SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='data_audit_log_action_check'\" | grep -q \"'rpc'\""
 check "tabel forge.data_audit_log ada" "[ \"$(psqlq "SELECT count(*) FROM information_schema.tables WHERE table_schema='forge' AND table_name='data_audit_log'")\" = 1 ]"
 
 # --- console user + project + end user ----------------------------------
@@ -218,6 +224,82 @@ CTOKEN2=$(echo "$SIGNUP2" | jq -r .token)
 R=$(curl -s -w '\n%{http_code}' "$BASE/api/v1/$REF/data-audit?table=ledger" -H "Authorization: Bearer $CTOKEN2")
 check "console user lain (non-pemilik) -> 404" "[ \"$(code_of "$R")\" = 404 ]"
 check "audit console lama (forge.audit_log) tidak berubah format" "[ \"$(psqlq "SELECT count(*) FROM forge.audit_log WHERE project_ref='$REF' AND action='table.create'")\" -ge 1 ]"
+
+# --- Fase 4 item 5: batch + RPC ---------------------------------------
+say "10. Batch: audit per baris seperti REST + rollback tanpa jejak audit"
+R=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/tables" -H "Authorization: Bearer $CTOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"widgets","columns":[{"name":"label","type":"text","nullable":false},{"name":"amount","type":"numeric"}]}')
+check "tabel widgets dibuat (201)" "[ \"$(code_of "$R")\" = 201 ]"
+for op in select insert update delete; do
+  curl -s -o /dev/null -X POST "$BASE/api/v1/$REF/tables/widgets/policies" -H "Authorization: Bearer $CTOKEN" -H 'Content-Type: application/json' \
+    -d "{\"role\":\"authenticated\",\"operation\":\"$op\",\"allowed\":true}"
+done
+B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/batch" -H "apikey: $APIKEY" -H 'Content-Type: application/json' \
+  -d '{"operations":[
+    {"method":"insert","table":"widgets","row":{"label":"w1","amount":"10.50"}},
+    {"method":"insert","table":"widgets","row":{"label":"w2","amount":"20.00"}}
+  ]}')
+check "batch insert 2 baris 200" "[ \"$(code_of "$B")\" = 200 ]"
+W1=$(body_of "$B" | jq -r '.results[0].id')
+W2=$(body_of "$B" | jq -r '.results[1].id')
+check "batch insert mengembalikan 2 id" "[ -n \"$W1\" ] && [ \"$W1\" != null ] && [ -n \"$W2\" ] && [ \"$W2\" != null ]"
+check "audit batch: 2 insert widgets tercatat" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert'")\" = 2 ]"
+check "audit batch insert: after.label w1 + actor service" "[ \"$(psqlq "SELECT (after->>'label') || '/' || actor_type FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert' AND row_id='$W1'")\" = w1/service ]"
+B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/batch" -H "apikey: $APIKEY" -H 'Content-Type: application/json' \
+  -d "{\"operations\":[
+    {\"method\":\"update\",\"table\":\"widgets\",\"filter\":{\"id\":\"eq.$W1\"},\"data\":{\"amount\":\"99.99\"}},
+    {\"method\":\"delete\",\"table\":\"widgets\",\"filter\":{\"id\":\"eq.$W2\"}}
+  ]}")
+check "batch update+delete 200" "[ \"$(code_of "$B")\" = 200 ]"
+check "audit batch: 1 update widgets" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='update'")\" = 1 ]"
+check "audit batch update: before.amount 10.50, after.amount 99.99" "[ \"$(psqlq "SELECT (before->>'amount') || '/' || (after->>'amount') FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='update' AND row_id='$W1'")\" = 10.50/99.99 ]"
+check "audit batch: 1 delete widgets" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='delete'")\" = 1 ]"
+check "audit batch delete: before.label w2, after null" "[ \"$(psqlq "SELECT (before->>'label') || '/' || coalesce(after::text,'NULL') FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='delete' AND row_id='$W2'")\" = w2/NULL ]"
+B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/batch" -H "apikey: $APIKEY" -H 'Content-Type: application/json' \
+  -d '{"operations":[
+    {"method":"insert","table":"widgets","row":{"label":"w3","amount":"30.00"}},
+    {"method":"insert","table":"widgets","row":{"label":"w3-bad","kolom_tidak_ada":"x"}}
+  ]}')
+check "batch dengan 1 operasi gagal -> 400 (rollback)" "[ \"$(code_of "$B")\" = 400 ]"
+check "rollback: baris w3 TIDAK ada di tabel" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert' AND after->>'label' = 'w3'")\" = 0 ] && [ \"$(curl -s "$BASE/api/v1/$REF/tables/widgets?label=eq.w3" -H "apikey: $APIKEY" | jq -r .count)\" = 0 ]"
+check "rollback: audit insert widgets tetap 2" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert'")\" = 2 ]"
+B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/batch" -H "Authorization: Bearer $UTOKEN" -H 'Content-Type: application/json' \
+  -d '{"operations":[{"method":"insert","table":"widgets","row":{"label":"w-user","amount":"1.00"}}]}')
+check "batch sebagai end-user 200" "[ \"$(code_of "$B")\" = 200 ]"
+WU=$(body_of "$B" | jq -r '.results[0].id')
+check "audit batch end-user: actor authenticated + user id" "[ \"$(psqlq "SELECT actor_type || '/' || actor_id FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert' AND row_id='$WU'")\" = authenticated/$USER_ID ]"
+
+say "11. RPC: audit invokasi (action=rpc) + batasan efek samping"
+mk_rpc() { # mk_rpc <name> <args-json> <returns-json> <language> <body>
+  curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/rpc" -H "Authorization: Bearer $CTOKEN" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"$1\",\"args\":$2,\"returns\":$3,\"language\":\"$4\",\"body\":\"$5\"}"
+}
+R=$(mk_rpc add_numbers '[{"name":"a","type":"integer"},{"name":"b","type":"integer"}]' '"integer"' 'sql' 'SELECT $1 + $2')
+check "buat RPC add_numbers 201" "[ \"$(code_of "$R")\" = 201 ]"
+R=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/rpc/add_numbers" -H "apikey: $APIKEY" -H 'Content-Type: application/json' -d '{"args":{"a":2,"b":3}}')
+check "panggil add_numbers(2,3) -> 200 + hasil 5" "[ \"$(code_of "$R")\" = 200 ] && [ \"$(body_of "$R" | jq -r '.data[0].add_numbers')\" = 5 ]"
+check "audit rpc: 1 baris add_numbers, row_count=1, actor service" "[ \"$(psqlq "SELECT count(*) || '/' || max(row_count) || '/' || max(actor_type) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='add_numbers' AND action='rpc'")\" = 1/1/service ]"
+check "audit rpc: filter memuat argumen JSON" "psqlq \"SELECT filter FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='add_numbers' AND action='rpc'\" | grep -q '\"a\":2'"
+R=$(mk_rpc note_void '[]' '"void"' 'plpgsql' 'BEGIN RETURN; END')
+check "buat RPC void note_void 201" "[ \"$(code_of "$R")\" = 201 ]"
+R=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/rpc/note_void" -H "apikey: $APIKEY" -H 'Content-Type: application/json' -d '{"args":{}}')
+check "panggil note_void -> 200 {ok:true}" "[ \"$(code_of "$R")\" = 200 ] && [ \"$(body_of "$R" | jq -r .ok)\" = true ]"
+check "audit rpc void: row_count null" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='note_void' AND action='rpc' AND row_count IS NULL")\" = 1 ]"
+R=$(mk_rpc insert_widget '[{"name":"label","type":"text"}]' '"uuid"' 'sql' 'INSERT INTO widgets(label, amount) VALUES ($1, 0) RETURNING id')
+check "buat RPC insert_widget 201" "[ \"$(code_of "$R")\" = 201 ]"
+R=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/rpc/insert_widget" -H "apikey: $APIKEY" -H 'Content-Type: application/json' -d '{"args":{"label":"via-rpc"}}')
+check "panggil insert_widget -> 200 + id kembali" "[ \"$(code_of "$R")\" = 200 ] && [ -n \"$(body_of "$R" | jq -r '.data[0].insert_widget')\" ]"
+WRPC=$(body_of "$R" | jq -r '.data[0].insert_widget')
+check "efek samping RPC: baris via-rpc ADA di tabel" "[ \"$(curl -s "$BASE/api/v1/$REF/tables/widgets?id=eq.$WRPC" -H "apikey: $APIKEY" | jq -r '.data[0].label')\" = via-rpc ]"
+check "audit rpc: invokasi insert_widget tercatat" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='insert_widget' AND action='rpc'")\" = 1 ]"
+check "BATASAN (jujur): efek samping RPC TIDAK dicatat sebagai audit insert" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='widgets' AND action='insert' AND row_id='$WRPC'")\" = 0 ]"
+R=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/v1/$REF/rpc/add_numbers" -H "apikey: $APIKEY" -H 'Content-Type: application/json' -d '{"args":{"a":2}}')
+check "panggil RPC argumen kurang -> 400" "[ \"$(code_of "$R")\" = 400 ]"
+check "panggilan RPC gagal TIDAK diaudit" "[ \"$(psqlq "SELECT count(*) FROM forge.data_audit_log WHERE project_ref='$REF' AND table_name='add_numbers' AND action='rpc'")\" = 1 ]"
+R=$(curl -s "$BASE/api/v1/$REF/data-audit?action=rpc" -H "Authorization: Bearer $CTOKEN")
+check "GET data-audit?action=rpc -> 3 invokasi" "[ \"$(echo "$R" | jq -r .count)\" = 3 ]"
+R=$(curl -s -w '\n%{http_code}' "$BASE/api/v1/$REF/data-audit?action=rpc" -H "Authorization: Bearer $CTOKEN2")
+check "GET data-audit?action=rpc non-pemilik -> 404" "[ \"$(code_of "$R")\" = 404 ]"
 
 echo
 echo "AUDIT+TYPES: PASS=$PASS FAIL=$FAIL"

@@ -8,9 +8,8 @@ import {
   signConsoleToken,
   createRefreshToken,
   rotateRefreshToken,
-  requireConsoleUser,
+  requireConsoleUserLive,
   requireConsoleProject,
-  type ConsoleUser,
 } from "../auth";
 import {
   badRequest,
@@ -40,11 +39,13 @@ const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
 /* flag `banned` di DB — trigger di migrasi 018 otomatis mencabut    */
 /* semua refresh token saat flag berubah false -> true. Akun yang     */
 /* di-ban: login ditolak, refresh ditolak, dan route console di file  */
-/* ini menolak access token-nya via requireConsoleUserLive. Access    */
-/* token JWT console itu stateless (15 menit, hanya diverifikasi      */
-/* dari secret di auth.ts), jadi token yang sudah terbit masih lolos  */
-/* di route lain sampai kedaluwarsa — refresh-nya sudah mati, jadi    */
-/* setelah max 15 menit akun terkunci penuh.                           */
+/* ini menolak access token-nya via requireConsoleUserLive (helper    */
+/* shared di auth.ts — dipakai juga route platform di platformB.ts /  */
+/* platformExtras.ts sejak Fase 4 item 4, supaya token lama akun      */
+/* yang di-ban langsung ditolak di semua route console/platform).     */
+/* Access token JWT console itu stateless (15 menit, hanya            */
+/* diverifikasi dari secret di auth.ts) — tanpa cek ban di DB, token  */
+/* yang sudah terbit masih lolos sampai kedaluwarsa.                   */
 /*                                                                     */
 /* RESET PASSWORD mengikuti pola reset end-user (authExtras.ts):      */
 /* token mentah 32 byte, hanya hash SHA-256 yang disimpan, TTL 1 jam, */
@@ -63,23 +64,11 @@ async function revokeConsoleSessions(consoleUserId: string): Promise<void> {
 }
 
 /**
- * Verifikasi console JWT SEKALIGUS status ban di DB. requireConsoleUser
- * (auth.ts) hanya memverifikasi signature — akun yang di-ban setelah
- * token terbit tetap lolos di sana sampai token kedaluwarsa (15 menit).
- * Route console di file ini memakai helper ini supaya token lama akun
- * yang di-ban langsung ditolak. Route di file lain belum memeriksa
- * ban — itu tindak lanjut untuk pemilik auth.ts.
+ * Verifikasi console JWT SEKALIGUS status ban di DB — helper shared
+ * di auth.ts (requireConsoleUserLive). requireConsoleUser (auth.ts)
+ * hanya memverifikasi signature — akun yang di-ban setelah token
+ * terbit tetap lolos di sana sampai token kedaluwarsa (15 menit).
  */
-async function requireConsoleUserLive(req: FastifyRequest): Promise<ConsoleUser> {
-  const user = requireConsoleUser(req);
-  const { rows } = await pool.query(
-    "SELECT banned FROM forge.console_users WHERE id = $1",
-    [user.id],
-  );
-  if (rows.length === 0 || rows[0].banned)
-    throw new ApiError(401, "account is disabled");
-  return user;
-}
 
 let consoleTransporter: nodemailer.Transporter | null = null;
 

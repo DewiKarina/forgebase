@@ -6,9 +6,9 @@
 # Spins up the backend against a FRESH local Postgres DB (forgebase_p3_19)
 # plus mock Google / mock GitHub / mock SMTP servers (Node stdlib only).
 # Three server runs, same DB:
-#   A. :3119 NODE_ENV=production, TANPA SMTP — OAuth state/PKCE + gate SMTP
-#   B. :3120 dev + mock SMTP — reset/magic lewat SMTP, end-to-end
-#   C. :3121 dev, tanpa SMTP — perilaku lama (outbox) tetap + ditandai dev
+#   A. :3319 NODE_ENV=production, TANPA SMTP — OAuth state/PKCE + gate SMTP
+#   B. :3320 dev + mock SMTP — reset/magic lewat SMTP, end-to-end
+#   C. :3321 dev, tanpa SMTP — perilaku lama (outbox) tetap + ditandai dev
 #
 # Checks (ringkas):
 #   A1. URL authorize Google/GitHub (+ per-project) memuat state + PKCE S256
@@ -18,25 +18,34 @@
 #   A5. State lintas alur (console <-> proyek) -> 401
 #   A6. Produksi tanpa SMTP: recover + magic-link -> 503, TANPA baris outbox
 #       baru dan TANPA token reset/magic baru di DB
+#   A8. (Fase 4 item 6) Produksi tanpa SMTP: resend-confirmation -> 503,
+#       TANPA token confirm baru dan TANPA baris outbox confirm baru
+#       (signup sendiri tetap 201 — confirm best-effort, lihat A7)
 #   B1. Dev + SMTP: recover -> 200 delivery=smtp, link reset DITERIMA mock
 #       SMTP, token dari email bisa reset password + login password baru
 #   B2. Dev + SMTP: magic-link -> 200 delivery=smtp, link diterima SMTP,
 #       verify -> 200 + token berfungsi, pakai ulang -> 400
+#   B3. (Fase 4 item 6) Dev + SMTP: link confirm dari signup DITERIMA mock
+#       SMTP, token bisa dipakai confirm (GET) + login email_verified=true;
+#       resend untuk user belum terverifikasi -> 200 + 1 pesan SMTP baru,
+#       token lama hangus, token baru bisa confirm
 #   C1. Dev tanpa SMTP: recover/magic -> 200 delivery=outbox-dev + baris
 #       outbox tercatat (perilaku lama dipertahankan, ditandai dev)
+#   C2. (Fase 4 item 6) Dev tanpa SMTP: confirm signup + resend tetap
+#       jalan via outbox-dev (perilaku lama dipertahankan)
 #
 # Keluar 0 bila semua cek lolos, 1 bila ada yang gagal.
 set -u
 cd "$(dirname "$0")"
 
-DB_NAME=forgebase_p3_19
+DB_NAME=forgebase_f4_smtp
 export DATABASE_URL="postgres://forgebase:forgebase123@localhost:5432/$DB_NAME"
-export FORGE_JWT_SECRET="p3-19-test-secret-that-is-long-enough-0123456789"
+export FORGE_JWT_SECRET="f4-smtp-test-secret-that-is-long-enough-0123456789"
 export RATE_LIMIT_GLOBAL=10000
-MOCK_GOOGLE=http://127.0.0.1:3122
-MOCK_GITHUB=http://127.0.0.1:3123
-MOCK_SMTP_PORT=3125
-LOG_DIR=/tmp/forgebase-p3-19
+MOCK_GOOGLE=http://127.0.0.1:3322
+MOCK_GITHUB=http://127.0.0.1:3323
+MOCK_SMTP_PORT=3325
+LOG_DIR=/tmp/forgebase-f4-smtp
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/test-p3-oauth-smtp.log"
 : > "$LOG"
@@ -58,7 +67,7 @@ psqlc() { psql "$DATABASE_URL" -tA -v ON_ERROR_STOP=1 -c "$1"; }
 # kalau tidak, 400 (provider menolak exchange). Skrip tes menulis file
 # itu dari DB sebelum tiap callback, dan untuk skenario "verifier salah"
 # menukar isi DB-nya (bukan file-nya).
-cat > /tmp/p3-19-mock-oauth.cjs <<'MOCKJS'
+cat > /tmp/f4-smtp-mock-oauth.cjs <<'MOCKJS'
 const http = require("http");
 const fs = require("fs");
 const crypto = require("crypto");
@@ -96,7 +105,7 @@ const google = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      const pkceErr = pkceCheck(body, "/tmp/p3-19-expected-verifier-google.txt");
+      const pkceErr = pkceCheck(body, "/tmp/f4-smtp-expected-verifier-google.txt");
       if (pkceErr) { console.log("PKCE reject google: " + pkceErr);
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: pkceErr })); return;
@@ -141,7 +150,7 @@ const github = http.createServer((req, res) => {
       const v = json.code_verifier;
       if (!v) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "missing_verifier" })); return; }
       let expected = "";
-      try { expected = fs.readFileSync("/tmp/p3-19-expected-verifier-github.txt", "utf8").trim(); } catch { expected = ""; }
+      try { expected = fs.readFileSync("/tmp/f4-smtp-expected-verifier-github.txt", "utf8").trim(); } catch { expected = ""; }
       if (expected && v !== expected) { console.log("PKCE reject github: pkce_mismatch"); res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "pkce_mismatch" })); return; }
       if (json.code === "valid-gh") {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -165,15 +174,15 @@ const github = http.createServer((req, res) => {
   }
   res.writeHead(404); res.end();
 });
-google.listen(3122, "127.0.0.1", () => console.log("mock google on 3122"));
-github.listen(3123, "127.0.0.1", () => console.log("mock github on 3123"));
+google.listen(3322, "127.0.0.1", () => console.log("mock google on 3322"));
+github.listen(3323, "127.0.0.1", () => console.log("mock github on 3323"));
 MOCKJS
 
 # --- mock SMTP (Node stdlib only): terima + simpan pesan mentah -----------
-cat > /tmp/p3-19-mock-smtp.cjs <<'SMTPJS'
+cat > /tmp/f4-smtp-mock-smtp.cjs <<'SMTPJS'
 const net = require("net");
 const fs = require("fs");
-const CAPTURE = "/tmp/p3-19-smtp-captured.txt";
+const CAPTURE = "/tmp/f4-smtp-smtp-captured.txt";
 fs.writeFileSync(CAPTURE, "");
 const server = net.createServer((sock) => {
   sock.write("220 mock-smtp ForgeBase test SMTP\r\n");
@@ -204,12 +213,12 @@ const server = net.createServer((sock) => {
     }
   });
 });
-server.listen(3125, "127.0.0.1", () => console.log("mock smtp on 3125"));
+server.listen(3325, "127.0.0.1", () => console.log("mock smtp on 3325"));
 SMTPJS
 
-node /tmp/p3-19-mock-oauth.cjs > "$LOG_DIR/mock-oauth.log" 2>&1 &
+node /tmp/f4-smtp-mock-oauth.cjs > "$LOG_DIR/mock-oauth.log" 2>&1 &
 MOCK_OAUTH_PID=$!
-node /tmp/p3-19-mock-smtp.cjs > "$LOG_DIR/mock-smtp.log" 2>&1 &
+node /tmp/f4-smtp-mock-smtp.cjs > "$LOG_DIR/mock-smtp.log" 2>&1 &
 MOCK_SMTP_PID=$!
 sleep 1
 kill -0 $MOCK_OAUTH_PID 2>/dev/null || { echo "mock oauth failed to start"; cat "$LOG_DIR/mock-oauth.log"; exit 1; }
@@ -217,7 +226,7 @@ kill -0 $MOCK_SMTP_PID 2>/dev/null || { echo "mock smtp failed to start"; cat "$
 trap 'kill $MOCK_OAUTH_PID $MOCK_SMTP_PID ${SERVER_PID:-} 2>/dev/null; exit ${FAIL:-1}' EXIT
 
 # --- fresh DB + migrate ----------------------------------------------------
-say "0. Fresh DB forgebase_p3_19 + migrate (025_oauth_states.sql)"
+say "0. Fresh DB forgebase_f4_smtp + migrate (025_oauth_states.sql)"
 psql "postgres://forgebase:forgebase123@localhost:5432/postgres" \
   -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DB_NAME' AND pid <> pg_backend_pid()" >> "$LOG" 2>&1 || true
 if ! psql "postgres://forgebase:forgebase123@localhost:5432/postgres" -v ON_ERROR_STOP=1 \
@@ -273,7 +282,7 @@ state_hash() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 verifier_for_state() { psqlc "SELECT code_verifier FROM forge.oauth_states WHERE state_hash='$(state_hash "$1")'"; }
 # expect_verifier <provider google|github> <raw-state> — tulis verifier benar
 # ke file yang dibaca mock, supaya mock menolak verifier yang berbeda.
-expect_verifier() { verifier_for_state "$2" > "/tmp/p3-19-expected-verifier-$1.txt"; }
+expect_verifier() { verifier_for_state "$2" > "/tmp/f4-smtp-expected-verifier-$1.txt"; }
 # fresh_state_for <base> <url-path> [auth-header] -> raw state dari URL authorize
 fresh_state_for() {
   local base="$1" path="$2" auth="${3:-}"
@@ -284,7 +293,7 @@ fresh_state_for() {
 }
 # smtp_text — isi capture SMTP dengan quoted-printable soft-break (= di
 # akhir baris) digabung kembali, supaya URL panjang bisa di-grep utuh.
-smtp_text() { python3 -c "import quopri,sys; sys.stdout.write(quopri.decodestring(open('/tmp/p3-19-smtp-captured.txt','rb').read()).decode('utf-8','replace'))"; }
+smtp_text() { python3 -c "import quopri,sys; sys.stdout.write(quopri.decodestring(open('/tmp/f4-smtp-smtp-captured.txt','rb').read()).decode('utf-8','replace'))"; }
 
 outbox_count() { # $1 = base, $2 = console token, $3 = ref, $4 = kind, $5 = email
   curl -s "$1/api/v1/$3/outbox?limit=100" -H "Authorization: Bearer $2" \
@@ -292,13 +301,13 @@ outbox_count() { # $1 = base, $2 = console token, $3 = ref, $4 = kind, $5 = emai
 }
 
 # ===========================================================================
-# RUN A — :3119, NODE_ENV=production, tanpa SMTP
+# RUN A — :3319, NODE_ENV=production, tanpa SMTP
 # ===========================================================================
-say "RUN A — production tanpa SMTP (:3119)"
-start_server 3119 production nosmtp
-BASE=http://127.0.0.1:3119
-: > /tmp/p3-19-expected-verifier-google.txt
-: > /tmp/p3-19-expected-verifier-github.txt
+say "RUN A — production tanpa SMTP (:3319)"
+start_server 3319 production nosmtp
+BASE=http://127.0.0.1:3319
+: > /tmp/f4-smtp-expected-verifier-google.txt
+: > /tmp/f4-smtp-expected-verifier-github.txt
 
 say "A1. URL authorize console Google memuat state + PKCE S256"
 URL_RES=$(curl -s "$BASE/auth/google/url")
@@ -350,7 +359,7 @@ PROJ=$(curl -s -X POST "$BASE/projects" -H "Authorization: Bearer $CTOKEN_A" -H 
 REF=$(echo "$PROJ" | jq -r .ref)
 check "project dibuat (ref=$REF)" "[ -n \"$REF\" ] && [ \"$REF\" != null ]"
 SET=$(curl -s -w '\n%{http_code}' -X PUT "$BASE/api/v1/$REF/settings" -H "Authorization: Bearer $CTOKEN_A" -H 'Content-Type: application/json' \
-  -d "{\"google_oauth_enabled\":true,\"google_client_id\":\"test-google-client-id\",\"google_client_secret\":\"test-google-client-secret\",\"google_redirect_uri\":\"http://127.0.0.1:3119/auth/$REF/google/callback\"}")
+  -d "{\"google_oauth_enabled\":true,\"google_client_id\":\"test-google-client-id\",\"google_client_secret\":\"test-google-client-secret\",\"google_redirect_uri\":\"http://127.0.0.1:3319/auth/$REF/google/callback\"}")
 check "PUT settings Google proyek 200" "[ \"$(code_of "$SET")\" = 200 ]"
 PURL=$(curl -s "$BASE/auth/$REF/google/url" -H "Authorization: Bearer $CTOKEN_A")
 check "per-project google/url memuat state + PKCE" "echo \"\$PURL\" | grep -q 'state=' && echo \"\$PURL\" | grep -q 'code_challenge_method=S256'"
@@ -407,15 +416,27 @@ check "magic-link 503 TIDAK menambah outbox magic" "[ \"$(outbox_count "$BASE" "
 check "magic-link 503 TIDAK membuat token magic di DB" "[ \"$(psqlc "SELECT count(*) FROM forge.auth_tokens WHERE project_ref='$REF' AND kind='magic'")\" = 0 ]"
 R2=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF/recover" -H 'Content-Type: application/json' -d '{"email":"tidak-ada@forgebase.local"}')
 check "recover email tak dikenal di produksi tanpa SMTP juga 503" "[ \"$(code_of "$R2")\" = 503 ]"
+
+say "A8. Produksi tanpa SMTP: resend-confirmation GAGAL 503, tanpa token/outbox confirm"
+check "signup produksi tanpa SMTP TIDAK membuat token confirm" "[ \"$(psqlc "SELECT count(*) FROM forge.auth_tokens WHERE project_ref='$REF' AND kind='confirm'")\" = 0 ]"
+check "signup produksi tanpa SMTP TIDAK menulis outbox confirm" "[ \"$(outbox_count "$BASE" "$CTOKEN_A" "$REF" confirm "$UEMAIL")\" = 0 ]"
+RC=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF/resend-confirmation" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL\"}")
+check "resend-confirmation produksi tanpa SMTP -> 503" "[ \"$(code_of "$RC")\" = 503 ]"
+RCBODY=$(body_of "$RC")
+check "pesan 503 resend-confirmation menyebut email/SMTP" "echo \"\$RCBODY\" | grep -qi smtp"
+check "resend 503 TIDAK membuat token confirm di DB" "[ \"$(psqlc "SELECT count(*) FROM forge.auth_tokens WHERE project_ref='$REF' AND kind='confirm'")\" = 0 ]"
+check "resend 503 TIDAK menambah outbox confirm" "[ \"$(outbox_count "$BASE" "$CTOKEN_A" "$REF" confirm "$UEMAIL")\" = 0 ]"
+RC2=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF/resend-confirmation" -H 'Content-Type: application/json' -d '{"email":"tidak-ada@forgebase.local"}')
+check "resend email tak dikenal di produksi tanpa SMTP juga 503" "[ \"$(code_of "$RC2")\" = 503 ]"
 stop_server
 
 # ===========================================================================
-# RUN B — :3120, dev + mock SMTP
+# RUN B — :3320, dev + mock SMTP
 # ===========================================================================
-say "RUN B — dev + mock SMTP (:3120)"
-: > /tmp/p3-19-smtp-captured.txt
-start_server 3120 "" smtp
-BASE=http://127.0.0.1:3120
+say "RUN B — dev + mock SMTP (:3320)"
+: > /tmp/f4-smtp-smtp-captured.txt
+start_server 3320 "" smtp
+BASE=http://127.0.0.1:3320
 
 say "B0. Setup console + project + end-user"
 TSB=$(date +%s)
@@ -431,13 +452,13 @@ S_B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF_B/signup" -H 'Content
 check "end-user signup run B 201" "[ \"$(code_of "$S_B")\" = 201 ]"
 
 say "B1. Reset password lewat SMTP mock, end-to-end"
-SMTP_BEFORE=$(grep -c "=====MSG=====" /tmp/p3-19-smtp-captured.txt || true)
+SMTP_BEFORE=$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)
 R_B=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF_B/recover" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_B\"}")
 check "recover + SMTP -> 200" "[ \"$(code_of "$R_B")\" = 200 ]"
 RBB=$(body_of "$R_B")
 check "recover + SMTP delivery=smtp" "echo \"\$RBB\" | jq -e '.delivery == \"smtp\"' >/dev/null"
 sleep 1
-SMTP_AFTER=$(grep -c "=====MSG=====" /tmp/p3-19-smtp-captured.txt || true)
+SMTP_AFTER=$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)
 check "mock SMTP menerima 1 pesan baru (reset)" "[ \"$SMTP_AFTER\" = \"$((SMTP_BEFORE + 1))\" ]"
 RESET_TOKEN=$(smtp_text | grep -o 'reset-password?token=[A-Za-z0-9_-]*' | tail -1 | cut -d= -f2)
 check "link reset ada di email SMTP" "[ -n \"$RESET_TOKEN\" ]"
@@ -470,14 +491,42 @@ MTOKEN=$(echo "$(body_of "$MV")" | jq -r .token)
 check "JWT dari magic link bisa GET /me" "[ \"$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/$REF_B/me" -H "Authorization: Bearer $MTOKEN")\" = 200 ]"
 MV2=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/auth/$REF_B/magic-link/verify" -H 'Content-Type: application/json' -d "{\"token\":\"$MAGIC_TOKEN\"}")
 check "magic token dipakai-ulang -> 400" "[ \"$MV2\" = 400 ]"
+
+say "B3. Confirm email lewat SMTP mock, end-to-end (Fase 4 item 6)"
+CONFIRM_TOKEN_B=$(smtp_text | grep -o 'confirm?token=[A-Za-z0-9_-]*' | tail -1 | cut -d= -f2)
+check "link confirm signup ada di email SMTP" "[ -n \"$CONFIRM_TOKEN_B\" ]"
+check "link confirm TIDAK masuk outbox (jalur SMTP)" "[ \"$(outbox_count "$BASE" "$CTOKEN_B" "$REF_B" confirm "$UEMAIL_B")\" = 0 ]"
+CB_CONF=$(curl -s -w '\n%{http_code}' "$BASE/auth/$REF_B/confirm?token=$CONFIRM_TOKEN_B")
+check "GET confirm token dari email -> 200" "[ \"$(code_of "$CB_CONF")\" = 200 ]"
+check "GET confirm menjawab email_verified=true" "[ \"$(body_of "$CB_CONF" | jq -r .email_verified)\" = true ]"
+L_VER=$(curl -s -X POST "$BASE/auth/$REF_B/login" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_B\",\"password\":\"UserBNewPass12345\"}")
+check "login sesudah confirm email_verified=true" "echo \"\$L_VER\" | jq -e '.user.email_verified == true' >/dev/null"
+SMTP_BEFORE_RESEND=$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)
+RC_B=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/auth/$REF_B/resend-confirmation" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_B\"}")
+check "resend user terverifikasi + SMTP -> 200 tanpa pesan baru" "[ \"$RC_B\" = 200 ] && [ \"$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)\" = \"$SMTP_BEFORE_RESEND\" ]"
+UEMAIL_B2="user-b2-$TSB@forgebase.local"
+curl -s -X POST "$BASE/auth/$REF_B/signup" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_B2\",\"password\":\"UserB2Pass12345\"}" >/dev/null
+OLD_B2=$(smtp_text | grep -o 'confirm?token=[A-Za-z0-9_-]*' | tail -1 | cut -d= -f2)
+check "user B2 punya token confirm awal dari SMTP" "[ -n \"$OLD_B2\" ]"
+SMTP_BEFORE_R2=$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)
+RC_B2=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF_B/resend-confirmation" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_B2\"}")
+check "resend user belum terverifikasi + SMTP -> 200" "[ \"$(code_of "$RC_B2")\" = 200 ]"
+sleep 1
+check "resend + SMTP mengirim 1 pesan baru" "[ \"$(grep -c "=====MSG=====" /tmp/f4-smtp-smtp-captured.txt || true)\" = \"$((SMTP_BEFORE_R2 + 1))\" ]"
+NEW_B2=$(smtp_text | grep -o 'confirm?token=[A-Za-z0-9_-]*' | tail -1 | cut -d= -f2)
+check "token confirm baru berbeda dari token lama" "[ -n \"$NEW_B2\" ] && [ \"$NEW_B2\" != \"$OLD_B2\" ]"
+C_OLD=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/auth/$REF_B/confirm" -H 'Content-Type: application/json' -d "{\"token\":\"$OLD_B2\"}")
+check "token confirm lama sesudah resend -> 400" "[ \"$C_OLD\" = 400 ]"
+C_NEW=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF_B/confirm" -H 'Content-Type: application/json' -d "{\"token\":\"$NEW_B2\"}")
+check "token confirm baru (POST) -> 200" "[ \"$(code_of "$C_NEW")\" = 200 ]"
 stop_server
 
 # ===========================================================================
-# RUN C — :3121, dev, tanpa SMTP (perilaku lama tetap, ditandai dev)
+# RUN C — :3321, dev, tanpa SMTP (perilaku lama tetap, ditandai dev)
 # ===========================================================================
-say "RUN C — dev tanpa SMTP (:3121)"
-start_server 3121 "" nosmtp
-BASE=http://127.0.0.1:3121
+say "RUN C — dev tanpa SMTP (:3321)"
+start_server 3321 "" nosmtp
+BASE=http://127.0.0.1:3321
 
 say "C1. Dev tanpa SMTP: recover/magic tetap jalan via outbox, ditandai dev"
 TSC=$(date +%s)
@@ -498,6 +547,21 @@ check "magic-link dev tanpa SMTP -> 200" "[ \"$(code_of "$M_C")\" = 200 ]"
 MCB=$(body_of "$M_C")
 check "magic-link dev delivery=outbox-dev" "echo \"\$MCB\" | jq -e '.delivery == \"outbox-dev\"' >/dev/null"
 check "magic-link dev tercatat di outbox" "[ \"$(outbox_count "$BASE" "$CTOKEN_C" "$REF_C" magic "$UEMAIL_C")\" = 1 ]"
+
+say "C2. Dev tanpa SMTP: confirm signup + resend tetap via outbox-dev (Fase 4 item 6)"
+check "confirm signup dev tercatat di outbox" "[ \"$(outbox_count "$BASE" "$CTOKEN_C" "$REF_C" confirm "$UEMAIL_C")\" = 1 ]"
+CONFIRM_TOKEN_C=$(curl -s "$BASE/api/v1/$REF_C/outbox?limit=100" -H "Authorization: Bearer $CTOKEN_C" \
+  | jq -r --arg e "$UEMAIL_C" '[.[] | select(.kind=="confirm" and .to_email==$e)][0].body' \
+  | grep -o 'token=[A-Za-z0-9_-]*' | head -1 | cut -d= -f2)
+check "token confirm dev bisa diambil dari outbox" "[ -n \"$CONFIRM_TOKEN_C\" ]"
+UEMAIL_C2="user-c2-$TSC@forgebase.local"
+curl -s -X POST "$BASE/auth/$REF_C/signup" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_C2\",\"password\":\"UserC2Pass12345\"}" >/dev/null
+check "signup user C2 dev: confirm di outbox" "[ \"$(outbox_count "$BASE" "$CTOKEN_C" "$REF_C" confirm "$UEMAIL_C2")\" = 1 ]"
+RC_C=$(curl -s -w '\n%{http_code}' -X POST "$BASE/auth/$REF_C/resend-confirmation" -H 'Content-Type: application/json' -d "{\"email\":\"$UEMAIL_C2\"}")
+check "resend user C2 dev tanpa SMTP -> 200" "[ \"$(code_of "$RC_C")\" = 200 ]"
+check "resend dev menambah 1 outbox confirm user C2" "[ \"$(outbox_count "$BASE" "$CTOKEN_C" "$REF_C" confirm "$UEMAIL_C2")\" = 2 ]"
+CC_C=$(curl -s -w '\n%{http_code}' "$BASE/auth/$REF_C/confirm?token=$CONFIRM_TOKEN_C")
+check "confirm token dari outbox dev -> 200" "[ \"$(code_of "$CC_C")\" = 200 ]"
 stop_server
 
 # --- summary ---------------------------------------------------------------

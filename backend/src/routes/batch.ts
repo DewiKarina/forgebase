@@ -12,7 +12,12 @@ import {
 import { broadcast } from "../realtime";
 import { checkPolicy } from "./policies";
 import { fireWebhooks, checkColumnWrite } from "./dbExtras";
-import { getTableDef, projectSchema, buildWhere } from "./tables";
+import { getTableDef, projectSchema, buildWhere, auditableRow, serializeRow } from "./tables";
+import {
+  logDataAudit,
+  actorFromProjectAccess,
+  type DataAuditEntry,
+} from "../dataAudit";
 
 /**
  * POST /api/v1/:ref/batch — run multiple inserts/updates/deletes in ONE
@@ -27,6 +32,16 @@ import { getTableDef, projectSchema, buildWhere } from "./tables";
  *   delete: { method: "delete", table, filter: {col: "eq.val"} } -> { deleted: n }
  * At most 50 operations per request. Row-level policies are enforced per
  * operation with the caller's role (anon / authenticated / service).
+ *
+ * Fase 4 item 5 — audit trail: setiap baris yang berubah dicatat di
+ * forge.data_audit_log dengan pola yang SAMA seperti jalur REST
+ * (routes/tables.ts): satu baris audit per baris yang berubah, dengan
+ * before/after (pre-SELECT untuk before pada update/delete, kolom yang
+ * tidak boleh dibaca actor dibuang, kolom date dinormalisasi — lewat
+ * auditableRow/serializeRow yang sama). Entri dikumpulkan selama
+ * transaksi dan baru ditulis SETELAH COMMIT berhasil, supaya batch yang
+ * di-rollback tidak meninggalkan jejak audit; audit tetap best-effort
+ * (logDataAudit tidak pernah throw).
  */
 const MAX_OPERATIONS = 50;
 
@@ -38,7 +53,8 @@ type OpResult =
 export function registerBatchRoutes(app: FastifyInstance): void {
   app.post("/api/v1/:ref/batch", async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role } = auth;
     await getProjectByRef(ref);
     const body = (req.body || {}) as Record<string, unknown>;
     const operations = body.operations as Array<Record<string, unknown>> | undefined;
@@ -50,6 +66,10 @@ export function registerBatchRoutes(app: FastifyInstance): void {
     const client = await pool.connect();
     const results: OpResult[] = [];
     const events: Array<{ project: string; table: string; event: string; row: Record<string, unknown> | null; old_row?: Record<string, unknown> }> = [];
+    // Fase 4 item 5: entri audit dikumpulkan selama transaksi, ditulis
+    // setelah COMMIT (lihat bawah) supaya rollback tidak meninggalkan audit.
+    const auditEntries: DataAuditEntry[] = [];
+    const auditActor = actorFromProjectAccess(req, auth);
     try {
       await client.query("BEGIN");
       for (const op of operations) {
@@ -87,6 +107,15 @@ export function registerBatchRoutes(app: FastifyInstance): void {
           const { rows } = await client.query(sql, values);
           results.push(rows[0]);
           events.push({ project: ref, table, event: "INSERT", row: rows[0] });
+          auditEntries.push({
+            projectRef: ref,
+            table,
+            action: "insert",
+            actor: auditActor,
+            rowId: String(rows[0].id),
+            before: null,
+            after: await auditableRow(ref, table, role, serializeRow(rows[0], cols), cols),
+          });
         } else if (method === "update") {
           const data = op.data as Record<string, unknown> | undefined;
           if (!data || typeof data !== "object" || Object.keys(data).length === 0)
@@ -113,8 +142,18 @@ export function registerBatchRoutes(app: FastifyInstance): void {
           const sql = `UPDATE ${qi(projectSchema(ref))}.${qi(table)} SET ${sets.join(", ")} ${where.sql} RETURNING *`;
           const { rows } = await client.query(sql, where.params);
           results.push(rows);
-          for (const row of rows)
+          for (const row of rows) {
             events.push({ project: ref, table, event: "UPDATE", row, old_row: oldById.get(String(row.id)) });
+            auditEntries.push({
+              projectRef: ref,
+              table,
+              action: "update",
+              actor: auditActor,
+              rowId: String(row.id),
+              before: await auditableRow(ref, table, role, oldById.get(String(row.id)) ?? null, cols),
+              after: await auditableRow(ref, table, role, serializeRow(row, cols), cols),
+            });
+          }
         } else if (method === "delete") {
           const filter = toFilter(op.filter);
           const params: unknown[] = [];
@@ -128,8 +167,18 @@ export function registerBatchRoutes(app: FastifyInstance): void {
           const sql = `DELETE FROM ${qi(projectSchema(ref))}.${qi(table)} ${where.sql} RETURNING *`;
           const { rows } = await client.query(sql, where.params);
           results.push({ deleted: rows.length });
-          for (const row of rows)
+          for (const row of rows) {
             events.push({ project: ref, table, event: "DELETE", row: null, old_row: row });
+            auditEntries.push({
+              projectRef: ref,
+              table,
+              action: "delete",
+              actor: auditActor,
+              rowId: String(row.id),
+              before: await auditableRow(ref, table, role, serializeRow(row, cols), cols),
+              after: null,
+            });
+          }
         } else {
           throw badRequest(`unknown method: ${String(method)} (insert, update, delete)`);
         }
@@ -143,6 +192,11 @@ export function registerBatchRoutes(app: FastifyInstance): void {
       client.release();
     }
     // Only broadcast/fire webhooks after the commit succeeded.
+    // Fase 4 item 5: audit juga baru ditulis setelah COMMIT — batch yang
+    // di-rollback (satu operasi gagal) tidak meninggalkan jejak audit.
+    // Di-await supaya pembaca audit langsung melihat entrinya setelah
+    // respons; logDataAudit best-effort dan tidak pernah throw.
+    for (const entry of auditEntries) await logDataAudit(entry);
     for (const e of events) broadcast(e);
     for (const e of events) {
       void fireWebhooks(

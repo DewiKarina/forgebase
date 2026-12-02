@@ -700,6 +700,41 @@ export class RealtimeChannel {
       for (const m of messages) {
         if (m && typeof m === "object") this.dispatch(m as Record<string, unknown>);
       }
+      // Fase 4 item 7: paginated replay — when the server says there
+      // is more (`has_more`), ask for the next page from `next_since`
+      // (the last seq of this page). Pages never overlap, and the seq
+      // dedup in dispatch drops anything already seen live, so the
+      // full replay arrives exactly once. No `limit` is sent: the
+      // server default (100) applies, and an old server that answers
+      // without `has_more` simply stops after one page.
+      if (
+        msg.has_more === true &&
+        typeof msg.next_since === "number" &&
+        this.ws &&
+        this.ws.readyState === WebSocket.OPEN &&
+        !this.closed
+      ) {
+        const scope =
+          typeof msg.table === "string" && msg.table
+            ? { table: msg.table }
+            : typeof msg.channel === "string" && msg.channel
+              ? { channel: msg.channel }
+              : null;
+        if (scope) {
+          try {
+            this.ws.send(
+              JSON.stringify({
+                type: "replay",
+                project: this.state.ref,
+                ...scope,
+                since: msg.next_since,
+              }),
+            );
+          } catch {
+            /* socket is going away; the next reconnect retries */
+          }
+        }
+      }
       return;
     }
     if (type === "subscribed") {
@@ -832,6 +867,8 @@ export class RealtimeChannel {
    * After a (re-)subscribe, ask the server for everything missed
    * since the highest `seq` seen on that scope. Once per connection
    * per scope; a first subscribe (nothing seen yet) asks for nothing.
+   * The server answers in pages (default 100); dispatch() follows
+   * `has_more` with `since: next_since` until the replay is complete.
    */
   private requestReplay(kind: "change" | "broadcast"): void {
     if (!this.opts.replay || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
