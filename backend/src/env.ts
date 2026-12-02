@@ -41,6 +41,30 @@ export const config = {
     "..",
     process.env.STORAGE_DIR || "../data/storage",
   ),
+  // ---- Storage driver (Fase 1 item 4) ----
+  // STORAGE_DRIVER: "disk" (default, file di STORAGE_DIR) atau "s3"
+  // (S3-compatible: AWS S3, MinIO, Cloudflare R2, ...). Kalau tidak
+  // diisi, driver "s3" dipakai otomatis begitu S3_BUCKET diisi.
+  // S3_ENDPOINT: mis. https://s3.amazonaws.com,
+  // https://<akun>.r2.cloudflarestorage.com, atau http://127.0.0.1:9000
+  // (MinIO lokal). S3_REGION default us-east-1. S3_FORCE_PATH_STYLE
+  // default true kecuali endpoint *.amazonaws.com (virtual-hosted
+  // style); set "false" secara eksplisit untuk bucket AWS yang
+  // menolak path-style. Kredensial TIDAK BOLEH di-commit — isi lewat
+  // env / secret manager deploy (Railway Variables dsb).
+  storageDriver: resolveStorageDriver(),
+  s3Endpoint: (process.env.S3_ENDPOINT || "").trim().replace(/\/$/, ""),
+  s3Bucket: (process.env.S3_BUCKET || "").trim(),
+  s3AccessKey: process.env.S3_ACCESS_KEY || "",
+  s3SecretKey: process.env.S3_SECRET_KEY || "",
+  s3Region: (process.env.S3_REGION || "us-east-1").trim(),
+  s3ForcePathStyle: resolveS3PathStyle(),
+  // STORAGE_PERSISTENT=true: operator menyatakan STORAGE_DIR sudah
+  // berupa mount volume persisten (Railway Volume / Render Disk /
+  // disk VPS). ALLOW_EPHEMERAL_STORAGE=true: sengaja mengizinkan
+  // disk ephemeral (deploy sekali buang). Lihat assertStorageReady().
+  storagePersistent: process.env.STORAGE_PERSISTENT === "true",
+  allowEphemeralStorage: process.env.ALLOW_EPHEMERAL_STORAGE === "true",
   // Google OAuth for console sign-in (optional). When the client ID or
   // secret is unset, the Google endpoints answer 501 "Google OAuth not
   // configured" instead of crashing or faking a login. GOOGLE_REDIRECT_URI
@@ -133,6 +157,94 @@ export const githubOAuthConfigured: boolean = Boolean(
 /** True when an SMTP server is configured for outgoing auth mail. */
 export const smtpConfigured: boolean = Boolean(config.smtpHost);
 
+/**
+ * S3 driver guard: when the S3 driver is selected, all four settings
+ * must be present. Fails fast at startup with the exact missing names
+ * instead of failing on the first upload.
+ */
+if (config.storageDriver === "s3") {
+  const missing = [
+    ["S3_ENDPOINT", config.s3Endpoint],
+    ["S3_BUCKET", config.s3Bucket],
+    ["S3_ACCESS_KEY", config.s3AccessKey],
+    ["S3_SECRET_KEY", config.s3SecretKey],
+  ]
+    .filter(([, v]) => !v)
+    .map(([k]) => k);
+  if (missing.length > 0) {
+    throw new Error(
+      `STORAGE_DRIVER=s3 requires ${missing.join(", ")} to be set. ` +
+        "See deploy/README.md \"Persistent storage\" for setup.",
+    );
+  }
+}
+
+/**
+ * Startup storage check (Fase 1 item 4). Called from
+ * registerStorageRoutes() — i.e. at server start, before listening.
+ *
+ * Disk driver:
+ *  - creates STORAGE_DIR and proves it is writable (write + delete a
+ *    probe file); a read-only or missing dir fails startup with a
+ *    clear message instead of failing on the first upload.
+ *  - in production (NODE_ENV=production) the disk MUST be a persistent
+ *    volume: refuse to start unless the operator asserts
+ *    STORAGE_PERSISTENT=true (Railway Volume / Render Disk / VPS disk
+ *    mounted at STORAGE_DIR) or explicitly opts out with
+ *    ALLOW_EPHEMERAL_STORAGE=true (throwaway deploys only — uploaded
+ *    files WILL be lost on redeploy).
+ *  - local/dev installs are never blocked: NODE_ENV is not
+ *    "production" there, so a plain local disk just works.
+ *
+ * S3 driver: nothing on local disk is required for durability, so no
+ * volume check applies. (Live S3 connectivity is verified by
+ * backend/test-storage-s3-stub.sh / the driver's listObjects call —
+ * startup only validates that the config is complete, see above.)
+ */
+export function assertStorageReady(): void {
+  if (config.storageDriver === "s3") {
+    // eslint-disable-next-line no-console
+    console.log(
+      `[forgebase] storage driver=s3 bucket=${config.s3Bucket} endpoint=${config.s3Endpoint} region=${config.s3Region}`,
+    );
+    return;
+  }
+  fs.mkdirSync(config.storageDir, { recursive: true });
+  const probe = path.join(config.storageDir, ".forgebase-write-test");
+  try {
+    fs.writeFileSync(probe, "ok");
+    fs.unlinkSync(probe);
+  } catch (err) {
+    throw new Error(
+      `STORAGE_DIR=${config.storageDir} is not writable: ${(err as Error).message}. ` +
+        "Point STORAGE_DIR at a writable directory (or a mounted persistent volume).",
+    );
+  }
+  const isProd = process.env.NODE_ENV === "production";
+  if (isProd && !config.storagePersistent && !config.allowEphemeralStorage) {
+    throw new Error(
+      "Refusing to start: NODE_ENV=production with the disk storage driver, but " +
+        `STORAGE_DIR=${config.storageDir} is not declared a persistent volume. ` +
+        "Uploaded files will be LOST on redeploy. Fix one of: (1) mount a persistent " +
+        "volume at STORAGE_DIR and set STORAGE_PERSISTENT=true, (2) switch to the S3 " +
+        "driver (STORAGE_DRIVER=s3 + S3_ENDPOINT/S3_BUCKET/S3_ACCESS_KEY/S3_SECRET_KEY), " +
+        "or (3) only for throwaway deploys, set ALLOW_EPHEMERAL_STORAGE=true. " +
+        "See deploy/README.md \"Persistent storage\".",
+    );
+  }
+  if (isProd && config.allowEphemeralStorage) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      "[forgebase] WARNING: ALLOW_EPHEMERAL_STORAGE=true — uploaded files WILL be lost on redeploy.",
+    );
+  }
+  // eslint-disable-next-line no-console
+  console.log(
+    `[forgebase] storage driver=disk dir=${config.storageDir}` +
+      (isProd ? " persistent=" + String(config.storagePersistent) : " (dev)"),
+  );
+}
+
 /** Base URL used to build links inside auth emails. */
 export function publicBaseUrl(): string {
   if (config.publicUrl) return config.publicUrl.replace(/\/$/, "");
@@ -141,6 +253,32 @@ export function publicBaseUrl(): string {
   // (https — the domain is served behind Caddy/nginx TLS termination).
   if (config.domain) return `https://${config.domain}`;
   return `http://127.0.0.1:${config.port}`;
+}
+
+/**
+ * Storage driver selection. Explicit STORAGE_DRIVER wins; otherwise
+ * "s3" is implied when S3_BUCKET is set, "disk" when it is not.
+ * Throws on an unknown value so a typo fails fast at startup instead
+ * of silently storing files on the wrong backend.
+ */
+function resolveStorageDriver(): "disk" | "s3" {
+  const raw = (process.env.STORAGE_DRIVER || "").trim().toLowerCase();
+  if (raw === "disk" || raw === "s3") return raw;
+  if (raw) {
+    throw new Error(
+      `STORAGE_DRIVER must be "disk" or "s3", got "${process.env.STORAGE_DRIVER}".`,
+    );
+  }
+  return process.env.S3_BUCKET ? "s3" : "disk";
+}
+
+/** Path-style addressing by default, except on real AWS endpoints. */
+function resolveS3PathStyle(): boolean {
+  if (process.env.S3_FORCE_PATH_STYLE !== undefined) {
+    return process.env.S3_FORCE_PATH_STYLE === "true";
+  }
+  const endpoint = (process.env.S3_ENDPOINT || "").toLowerCase();
+  return !endpoint.endsWith(".amazonaws.com");
 }
 
 /**

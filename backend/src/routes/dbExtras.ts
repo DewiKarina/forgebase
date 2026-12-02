@@ -276,11 +276,128 @@ function validateWebhookBody(body: Record<string, unknown>): {
 
 const RPC_ARG_TYPES: readonly string[] = COLUMN_TYPES;
 const RPC_RETURN_TYPES: readonly string[] = [...COLUMN_TYPES, "void", "trigger"];
+/** Scalar types a SETOF / TABLE return may carry. bigint/numeric are
+ *  output-only (count() etc.): they are never accepted as RPC arguments. */
+const RPC_SETOF_TYPES: readonly string[] = [...COLUMN_TYPES, "bigint", "numeric"];
+/** Roles that may be granted permission to call an RPC function. */
+const RPC_ROLES: readonly string[] = ["anon", "authenticated", "service"];
 
 function pgTypeForRpc(type: string): string {
   if (type === "real") return "double precision";
   if (type === "timestamp") return "timestamptz";
   return type;
+}
+
+/** A validated RPC return definition: one scalar, SETOF <scalar>, or
+ *  TABLE (<validated columns>). Column names must be plain identifiers
+ *  and types come from the allow-list above, so no raw SQL from the
+ *  caller can reach the CREATE FUNCTION statement. */
+type RpcReturns =
+  | { kind: "scalar"; type: string }
+  | { kind: "setof"; type: string }
+  | { kind: "table"; columns: { name: string; type: string }[] };
+
+function parseRpcReturns(raw: unknown): RpcReturns {
+  if (typeof raw === "string") {
+    if (!RPC_RETURN_TYPES.includes(raw))
+      throw badRequest(
+        `invalid returns type: ${raw} (allowed: ${RPC_RETURN_TYPES.join(", ")}, ` +
+          `or {"setof": "<type>"} / {"table": [{"name", "type"}]})`,
+      );
+    return { kind: "scalar", type: raw };
+  }
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.setof === "string" && obj.table === undefined) {
+      if (!RPC_SETOF_TYPES.includes(obj.setof))
+        throw badRequest(
+          `invalid setof type: ${obj.setof} (allowed: ${RPC_SETOF_TYPES.join(", ")})`,
+        );
+      return { kind: "setof", type: obj.setof };
+    }
+    if (Array.isArray(obj.table) && obj.setof === undefined) {
+      const cols = obj.table as unknown[];
+      if (cols.length === 0 || cols.length > 64)
+        throw badRequest("table returns needs 1..64 columns");
+      const seen = new Set<string>();
+      const columns = cols.map((c) => {
+        const col = c as Record<string, unknown>;
+        if (!isValidIdent(col.name))
+          throw badRequest(`invalid return column name: ${String(col.name)} (only [a-z0-9_])`);
+        if (typeof col.type !== "string" || !RPC_SETOF_TYPES.includes(col.type))
+          throw badRequest(
+            `invalid return column type: ${String(col.type)} (allowed: ${RPC_SETOF_TYPES.join(", ")})`,
+          );
+        const name = String(col.name).toLowerCase();
+        if (seen.has(name)) throw badRequest(`duplicate return column: ${name}`);
+        seen.add(name);
+        return { name, type: col.type as string };
+      });
+      return { kind: "table", columns };
+    }
+  }
+  throw badRequest(
+    "invalid returns: use a scalar type, {\"setof\": \"<type>\"}, or " +
+      "{\"table\": [{\"name\": \"<col>\", \"type\": \"<type>\"}]}",
+  );
+}
+
+function rpcReturnsSql(r: RpcReturns): string {
+  if (r.kind === "scalar") return r.type === "vector" ? "vector" : pgTypeForRpc(r.type);
+  if (r.kind === "setof") return `SETOF ${pgTypeForRpc(r.type)}`;
+  return `TABLE (${r.columns.map((c) => `${qi(c.name)} ${pgTypeForRpc(c.type)}`).join(", ")})`;
+}
+
+/** Validate the optional `allowed_roles` create field. `undefined` =
+ *  legacy open default (no rows stored, every role may call — kept so
+ *  pre-existing functions keep working). A non-empty array stores an
+ *  explicit allow-list; an empty array is rejected here (use
+ *  PUT /rpc/:name/roles with [] to re-open a locked function). */
+function parseRpcAllowedRoles(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0)
+    throw badRequest("allowed_roles must be a non-empty array, or omitted for the open default");
+  const roles: string[] = [];
+  for (const r of raw) {
+    if (typeof r !== "string" || !RPC_ROLES.includes(r))
+      throw badRequest(`invalid role: ${String(r)} (allowed: ${RPC_ROLES.join(", ")})`);
+    if (!roles.includes(r)) roles.push(r);
+  }
+  return roles;
+}
+
+/** Allow-list for one function, or null when no rows exist (legacy open
+ *  default: any role may call). */
+async function getRpcAllowedRoles(ref: string, name: string): Promise<string[] | null> {
+  const { rows } = await pool.query(
+    `SELECT role FROM forge.rpc_authorizations
+      WHERE project_ref = $1 AND function_name = $2 ORDER BY role`,
+    [ref, name],
+  );
+  if (rows.length === 0) return null;
+  return rows.map((r) => r.role as string);
+}
+
+/** Replace the allow-list for one function. `null` (or []) deletes all
+ *  rows, restoring the legacy open default. */
+async function setRpcAllowedRoles(
+  ref: string,
+  name: string,
+  roles: string[] | null,
+): Promise<void> {
+  await pool.query(
+    `DELETE FROM forge.rpc_authorizations WHERE project_ref = $1 AND function_name = $2`,
+    [ref, name],
+  );
+  if (roles) {
+    for (const role of roles) {
+      await pool.query(
+        `INSERT INTO forge.rpc_authorizations (project_ref, function_name, role)
+           VALUES ($1, $2, $3) ON CONFLICT (project_ref, function_name, role) DO NOTHING`,
+        [ref, name, role],
+      );
+    }
+  }
 }
 
 /** Map a Postgres type name back to a ForgeBase column type (for RPC args). */
@@ -307,6 +424,11 @@ interface RpcFunction {
   identity_args: string;
   returns: string;
   language: string;
+  /** True when the function runs SECURITY DEFINER (as its owner). */
+  security_definer: boolean;
+  /** Roles allowed to call it, or null for the legacy open default
+   *  (no rows in forge.rpc_authorizations: any role may call). */
+  allowed_roles: string[] | null;
 }
 
 async function listProjectFunctions(ref: string): Promise<RpcFunction[]> {
@@ -315,7 +437,8 @@ async function listProjectFunctions(ref: string): Promise<RpcFunction[]> {
             pg_get_function_arguments(p.oid) AS args_sql,
             pg_get_function_identity_arguments(p.oid) AS identity_args,
             pg_get_function_result(p.oid) AS returns,
-            l.lanname AS language
+            l.lanname AS language,
+            p.prosecdef AS security_definer
        FROM pg_proc p
        JOIN pg_namespace n ON n.oid = p.pronamespace
        JOIN pg_language l ON l.oid = p.prolang
@@ -323,12 +446,25 @@ async function listProjectFunctions(ref: string): Promise<RpcFunction[]> {
       ORDER BY p.proname`,
     [projectSchema(ref)],
   );
+  const authz = await pool.query(
+    `SELECT function_name, role FROM forge.rpc_authorizations
+      WHERE project_ref = $1 ORDER BY function_name, role`,
+    [ref],
+  );
+  const rolesByFn = new Map<string, string[]>();
+  for (const r of authz.rows) {
+    const list = rolesByFn.get(r.function_name as string) ?? [];
+    list.push(r.role as string);
+    rolesByFn.set(r.function_name as string, list);
+  }
   return rows.map((r) => ({
     name: r.name as string,
     args: parseFunctionArgs(r.args_sql as string),
     identity_args: r.identity_args as string,
     returns: r.returns as string,
     language: r.language as string,
+    security_definer: r.security_definer as boolean,
+    allowed_roles: rolesByFn.get(r.name as string) ?? null,
   }));
 }
 
@@ -981,12 +1117,16 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
         throw badRequest(`invalid argument type: ${String(a.type)} (allowed: ${RPC_ARG_TYPES.join(", ")})`);
       argSql.push(`${qi(a.name as string)} ${a.type === "vector" ? "vector" : pgTypeForRpc(a.type as string)}`);
     }
-    const returns = body.returns as string;
-    if (typeof returns !== "string" || !RPC_RETURN_TYPES.includes(returns))
-      throw badRequest(`invalid returns type: ${String(returns)} (allowed: ${RPC_RETURN_TYPES.join(", ")})`);
+    const returns = parseRpcReturns(body.returns);
     const language = body.language as string;
     if (language !== "sql" && language !== "plpgsql")
       throw badRequest("language must be 'sql' or 'plpgsql'");
+    // SECURITY DEFINER runs the body as the function owner, so it can
+    // read tables the caller cannot. The search_path is pinned below
+    // (project schema, public) — a definer function must never resolve
+    // unqualified names through a caller-controlled search_path.
+    const securityDefiner = body.security_definer === true;
+    const allowedRoles = parseRpcAllowedRoles(body.allowed_roles);
     const fnBody = body.body as string;
     if (typeof fnBody !== "string" || !fnBody.trim()) throw badRequest("body is required");
     if (fnBody.includes("$func$") || fnBody.includes("$$"))
@@ -995,7 +1135,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       throw badRequest("function body contains a blocked statement or references the internal forge schema");
     const sql =
       `CREATE OR REPLACE FUNCTION ${qi(projectSchema(ref))}.${qi(name)}(${argSql.join(", ")}) ` +
-      `RETURNS ${returns === "vector" ? "vector" : pgTypeForRpc(returns)} ` +
+      `RETURNS ${rpcReturnsSql(returns)} ` +
       // Unquoted list on purpose — but the schema name itself must be a
       // quoted identifier: SET search_path = 'p_my-app, public' (one quoted
       // string) stores a single schema literally named "p_my-app, public",
@@ -1005,10 +1145,22 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
       `AS $func$${fnBody}$func$`;
     try {
       await pool.query(sql);
+      // CREATE OR REPLACE keeps the old SECURITY attribute when the
+      // clause is omitted, so set it explicitly either way.
+      await pool.query(
+        `ALTER FUNCTION ${qi(projectSchema(ref))}.${qi(name)}(${argSql.join(", ")}) ` +
+          (securityDefiner ? `SECURITY DEFINER` : `SECURITY INVOKER`),
+      );
     } catch (err) {
       throw dbError(err);
     }
-    await logAudit(user.email, "rpc.create", ref, { function: name });
+    await setRpcAllowedRoles(ref, name, allowedRoles ?? null);
+    await logAudit(user.email, "rpc.create", ref, {
+      function: name,
+      returns: body.returns,
+      security_definer: securityDefiner,
+      allowed_roles: allowedRoles ?? null,
+    });
     const fn = await getProjectFunction(ref, name);
     return reply.code(201).send({ function: fn });
   });
@@ -1017,6 +1169,42 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
     return listProjectFunctions(ref);
+  });
+
+  // ---- RPC authorization (per-function allow-list) ----
+  // No rows = legacy open default (any role may call). Rows = only the
+  // listed roles may call; everyone else gets 403. The service role
+  // (project API key / console JWT) always bypasses the list, like it
+  // bypasses row-level policies elsewhere.
+  app.get("/api/v1/:ref/rpc/:name/roles", async (req) => {
+    const { ref, name } = req.params as { ref: string; name: string };
+    if (!isValidIdent(name)) throw badRequest("invalid function name");
+    await requireConsoleProject(req, ref);
+    const fn = await getProjectFunction(ref, name);
+    if (!fn) throw notFound(`function not found: ${name}`);
+    const allowed = await getRpcAllowedRoles(ref, name);
+    return { function: name, allowed_roles: allowed, open: allowed === null };
+  });
+
+  app.put("/api/v1/:ref/rpc/:name/roles", async (req, reply) => {
+    const { ref, name } = req.params as { ref: string; name: string };
+    if (!isValidIdent(name)) throw badRequest("invalid function name");
+    const { user } = await requireConsoleProject(req, ref);
+    const fn = await getProjectFunction(ref, name);
+    if (!fn) throw notFound(`function not found: ${name}`);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const roles = body.roles as unknown;
+    if (!Array.isArray(roles))
+      throw badRequest("roles must be an array (empty array re-opens the function to all roles)");
+    const parsed: string[] = [];
+    for (const r of roles) {
+      if (typeof r !== "string" || !RPC_ROLES.includes(r))
+        throw badRequest(`invalid role: ${String(r)} (allowed: ${RPC_ROLES.join(", ")})`);
+      if (!parsed.includes(r)) parsed.push(r);
+    }
+    await setRpcAllowedRoles(ref, name, parsed.length === 0 ? null : parsed);
+    await logAudit(user.email, "rpc.roles", ref, { function: name, allowed_roles: parsed });
+    return reply.send({ function: name, allowed_roles: parsed.length === 0 ? null : parsed, open: parsed.length === 0 });
   });
 
   app.delete("/api/v1/:ref/rpc/:name", async (req, reply) => {
@@ -1034,6 +1222,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
         throw dbError(err);
       }
     }
+    await setRpcAllowedRoles(ref, name, null);
     await logAudit(user.email, "rpc.delete", ref, { function: name });
     return reply.code(204).send();
   });
@@ -1046,6 +1235,16 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     if (!fn) throw notFound(`function not found: ${name}`);
     if (fn.returns === "trigger")
       throw badRequest("trigger functions cannot be called directly; attach one to a table trigger instead");
+    // Per-function authorization (forge.rpc_authorizations). No rows =
+    // legacy open default. The service role (project API key / console
+    // JWT) always bypasses the list, like it bypasses row-level
+    // policies elsewhere; SECURITY DEFINER functions additionally run
+    // as the function owner inside Postgres.
+    if (role !== "service") {
+      const allowed = await getRpcAllowedRoles(ref, name);
+      if (allowed !== null && !allowed.includes(role))
+        throw new ApiError(403, `role '${role}' is not allowed to call RPC function '${name}'`);
+    }
     const body = (req.body || {}) as Record<string, unknown>;
     const argsIn = (body.args ?? {}) as Record<string, unknown>;
     if (typeof argsIn !== "object" || Array.isArray(argsIn))
@@ -1073,7 +1272,6 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
     } catch (err) {
       throw dbError(err);
     }
-    void role; // RPC calls run as the caller; RLS inside the function body is the function's own business.
     if (fn.returns === "void") return reply.send({ ok: true });
     return reply.send({
       data: rows.map((row) => {

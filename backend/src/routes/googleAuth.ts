@@ -6,9 +6,14 @@ import {
   hashPassword,
   signConsoleToken,
   createRefreshToken,
+  getProjectByRef,
+  issueUserSession,
+  type ProjectIdentity,
 } from "../auth";
-import { config, googleOAuthConfigured } from "../env";
+import { config, googleOAuthConfigured, publicBaseUrl } from "../env";
 import { badRequest, ApiError } from "../util";
+import { getProjectSettings, assertSignupAllowed, type ProjectSettings } from "./projectSettings";
+import { triggerAuthHooks } from "./authExtras";
 
 const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
 
@@ -30,11 +35,17 @@ function notConfigured(): ApiError {
 
 /**
  * Verify a Google id_token against Google's JWKS: RS256 signature,
- * issuer, audience (= our client ID) and expiry. This is the check
- * Google's own libraries perform; the userinfo endpoint below is only
- * the fallback for token responses without an id_token.
+ * issuer, audience (= the OAuth client ID it was issued for) and expiry.
+ * This is the check Google's own libraries perform; the userinfo endpoint
+ * below is only the fallback for token responses without an id_token.
+ * The `sub` claim is returned alongside the email: it is Google's stable
+ * per-client user id, used to link the Google account to a forge.users
+ * row (see the per-project callback).
  */
-async function verifyIdToken(idToken: string): Promise<{ email: string; emailVerified: boolean }> {
+async function verifyIdToken(
+  idToken: string,
+  audience: string,
+): Promise<{ email: string; sub: string }> {
   const decoded = jwt.decode(idToken, { complete: true }) as {
     header?: { kid?: string; alg?: string };
     payload?: Record<string, unknown>;
@@ -58,7 +69,7 @@ async function verifyIdToken(idToken: string): Promise<{ email: string; emailVer
     payload = jwt.verify(idToken, publicKey, {
       algorithms: ["RS256"],
       issuer: GOOGLE_ISSUERS,
-      audience: config.googleClientId,
+      audience,
     }) as Record<string, unknown>;
   } catch (err) {
     throw new ApiError(401, `Google id_token verification failed: ${(err as Error).message}`);
@@ -69,15 +80,19 @@ async function verifyIdToken(idToken: string): Promise<{ email: string; emailVer
   if (payload.email_verified !== true) {
     throw new ApiError(401, "Google account has no verified email");
   }
-  return { email: (payload.email as string).toLowerCase(), emailVerified: true };
+  if (typeof payload.sub !== "string" || !payload.sub) {
+    throw new ApiError(401, "Google id_token has no sub claim");
+  }
+  return { email: (payload.email as string).toLowerCase(), sub: payload.sub };
 }
 
-async function fetchUserinfo(accessToken: string): Promise<{ email: string }> {
+async function fetchUserinfo(accessToken: string): Promise<{ email: string; sub: string }> {
   const userRes = await fetch(GOOGLE_USERINFO_URL, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!userRes.ok) throw new ApiError(401, "Google userinfo lookup failed");
   const userinfo = (await userRes.json()) as {
+    sub?: string;
     email?: string;
     email_verified?: boolean;
     name?: string;
@@ -85,7 +100,75 @@ async function fetchUserinfo(accessToken: string): Promise<{ email: string }> {
   if (!userinfo.email || userinfo.email_verified === false) {
     throw new ApiError(401, "Google account has no verified email");
   }
-  return { email: userinfo.email.toLowerCase() };
+  if (!userinfo.sub) throw new ApiError(401, "Google userinfo has no sub claim");
+  return { email: userinfo.email.toLowerCase(), sub: userinfo.sub };
+}
+
+// ---------------------------------------------------------------------------
+// Per-project Google sign-in for end users (Fase 1 item 3).
+// Unlike the console flow above (one server-wide Google client), each
+// project brings its own Google OAuth client, stored in its project
+// settings (projectSettings.ts). The callback finds-or-creates a
+// forge.users row by email, links the Google `sub` in its metadata, and
+// issues a normal end-user JWT via issueUserSession — the same session
+// (forge.user_sessions + `sid` claim) as password login, so revocation
+// works the same way.
+// ---------------------------------------------------------------------------
+
+function projectNotConfigured(): ApiError {
+  return new ApiError(
+    501,
+    "Google sign-in is not configured for this project — enable it in the project settings and set a Google OAuth client ID and secret",
+  );
+}
+
+interface ProjectGoogleConfig {
+  project: ProjectIdentity;
+  settings: ProjectSettings;
+  redirectUri: string;
+}
+
+/** Load the project + its Google OAuth config, or throw 404 / 501. */
+async function getProjectGoogleConfig(ref: string): Promise<ProjectGoogleConfig> {
+  const project = await getProjectByRef(ref);
+  const settings = await getProjectSettings(ref);
+  if (
+    !settings.google_oauth_enabled ||
+    !settings.google_client_id ||
+    !settings.google_client_secret
+  ) {
+    throw projectNotConfigured();
+  }
+  const redirectUri =
+    settings.google_redirect_uri || `${publicBaseUrl()}/auth/${ref}/google/callback`;
+  return { project, settings, redirectUri };
+}
+
+/**
+ * CSRF protection for the per-project flow: the `state` parameter is a
+ * short-lived JWT signed with the project's own JWT secret, so no
+ * server-side state store is needed. The console flow has no state
+ * (unchanged behaviour); the per-project flow requires it.
+ */
+function signOAuthState(project: ProjectIdentity, ref: string): string {
+  return jwt.sign(
+    { type: "google_oauth_state", project: ref, nonce: crypto.randomBytes(16).toString("hex") },
+    project.jwtSecret,
+    { expiresIn: "10m" },
+  );
+}
+
+function verifyOAuthState(project: ProjectIdentity, ref: string, state: unknown): void {
+  if (typeof state !== "string" || !state) throw badRequest("missing state parameter");
+  let payload: jwt.JwtPayload;
+  try {
+    payload = jwt.verify(state, project.jwtSecret) as jwt.JwtPayload;
+  } catch {
+    throw new ApiError(401, "invalid state parameter");
+  }
+  if (payload.type !== "google_oauth_state" || payload.project !== ref) {
+    throw new ApiError(401, "invalid state parameter");
+  }
 }
 
 export function registerGoogleAuthRoutes(app: FastifyInstance): void {
@@ -135,7 +218,7 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
     // issuer + audience + expiry via JWKS) when present, otherwise the
     // userinfo endpoint with the Google-issued access token.
     const { email } = tokenJson.id_token
-      ? await verifyIdToken(tokenJson.id_token)
+      ? await verifyIdToken(tokenJson.id_token, config.googleClientId)
       : tokenJson.access_token
         ? await fetchUserinfo(tokenJson.access_token)
         : (() => {
@@ -180,4 +263,106 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
   // issue ForgeBase tokens.
   const cbOpts = { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } };
   app.get("/auth/google/callback", cbOpts, callbackHandler);
+
+  // -- Per-project end-user Google sign-in ---------------------------------
+  const projectUrlOpts = { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } };
+  // GET /auth/:ref/google/url — the Google authorization URL for this
+  // project's own OAuth client, with a signed `state` (CSRF protection).
+  // 404 for an unknown project, 501 when Google sign-in is not
+  // configured for it. `redirect_uri` is the exact callback URI to
+  // register in Google Cloud Console.
+  app.get("/auth/:ref/google/url", projectUrlOpts, async (req) => {
+    const { ref } = req.params as { ref: string };
+    const { project, settings, redirectUri } = await getProjectGoogleConfig(ref);
+    const params = new URLSearchParams({
+      client_id: settings.google_client_id as string,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid email profile",
+      access_type: "online",
+      prompt: "select_account",
+      state: signOAuthState(project, ref),
+    });
+    return { url: `${GOOGLE_AUTH_URL}?${params.toString()}`, redirect_uri: redirectUri };
+  });
+
+  // GET /auth/:ref/google/callback?code=...&state=... — exchange the code
+  // with the project's own client, verify the Google identity (id_token
+  // RS256 via JWKS, audience = the project's client ID; userinfo as the
+  // fallback), then find-or-create the end user by email and issue a
+  // normal end-user JWT ({user, token}, same shape as POST /auth/:ref/login).
+  // A first-time Google user is created with a random unusable password
+  // and the Google `sub` linked in metadata; a returning user is linked
+  // on first login and rejected if the email is already linked to a
+  // different Google account. New users still honour allow_signup.
+  const projectCbOpts = { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } };
+  app.get("/auth/:ref/google/callback", projectCbOpts, async (req, reply) => {
+    const { ref } = req.params as { ref: string };
+    const { project, settings, redirectUri } = await getProjectGoogleConfig(ref);
+    const q = req.query as Record<string, string | undefined>;
+    verifyOAuthState(project, ref, q.state);
+    if (typeof q.error === "string") throw badRequest(`Google sign-in failed: ${q.error}`);
+    if (!q.code) throw badRequest("missing code from Google");
+
+    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code: q.code,
+        client_id: settings.google_client_id as string,
+        client_secret: settings.google_client_secret as string,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+      }),
+    });
+    if (!tokenRes.ok) throw new ApiError(401, "Google code exchange failed");
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      id_token?: string;
+    };
+    const { email, sub } = tokenJson.id_token
+      ? await verifyIdToken(tokenJson.id_token, settings.google_client_id as string)
+      : tokenJson.access_token
+        ? await fetchUserinfo(tokenJson.access_token)
+        : (() => {
+            throw new ApiError(401, "Google returned no id_token or access token");
+          })();
+
+    const existing = await pool.query(
+      "SELECT id, email, banned, metadata, created_at FROM forge.users WHERE project_ref = $1 AND email = $2",
+      [ref, email],
+    );
+    let user: { id: string; email: string; created_at: string };
+    let isNew = false;
+    if (existing.rows.length > 0) {
+      const row = existing.rows[0];
+      if (row.banned) throw new ApiError(401, "user is banned");
+      const linkedSub = (row.metadata as Record<string, unknown> | null)?.google_sub;
+      if (typeof linkedSub === "string" && linkedSub !== sub) {
+        throw new ApiError(
+          409,
+          "this email is already linked to a different Google account",
+        );
+      }
+      await pool.query(
+        "UPDATE forge.users SET metadata = metadata || $1::jsonb, last_sign_in_at = now() WHERE id = $2",
+        [JSON.stringify({ google_sub: sub }), row.id],
+      );
+      user = { id: row.id, email: row.email, created_at: row.created_at };
+    } else {
+      assertSignupAllowed(settings);
+      const unusable = await hashPassword(crypto.randomBytes(32).toString("hex"));
+      const { rows } = await pool.query(
+        `INSERT INTO forge.users (project_ref, email, password_hash, metadata)
+         VALUES ($1,$2,$3,$4::jsonb) RETURNING id, email, created_at`,
+        [ref, email, unusable, JSON.stringify({ google_sub: sub })],
+      );
+      user = rows[0];
+      isNew = true;
+    }
+    const { token } = await issueUserSession(project, user.id, user.email, req);
+    await pool.query("UPDATE forge.users SET last_sign_in_at = now() WHERE id = $1", [user.id]);
+    await triggerAuthHooks(project, isNew ? "signup" : "login", { id: user.id, email: user.email });
+    return reply.send({ user: { id: user.id, email: user.email, created_at: user.created_at }, token });
+  });
 }

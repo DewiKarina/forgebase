@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireConsoleUser, requireConsoleProject, type ProjectRole } from "../auth";
+import { requireConsoleUser, requireConsoleProject, type ProjectRole, type EndUserIdentity } from "../auth";
 import { badRequest, notFound, isValidIdent, qi, ApiError } from "../util";
 import { logAudit } from "./audit";
 
@@ -16,6 +16,57 @@ export interface Policy {
 }
 
 const OPERATIONS: RlsOperation[] = ["select", "insert", "update", "delete"];
+
+/**
+ * Caller-identity placeholders usable as a policy's `filter_value`
+ * (whole value only — never embedded inside a longer string).
+ * - `$auth.uid`   — the end-user id (`sub` claim of the project JWT)
+ * - `$auth.email` — the end-user email from the same JWT
+ * They are resolved server-side from the verified identity (see
+ * requireProjectAccess / requireEndUser in auth.ts) and always passed
+ * to Postgres as a bound parameter — never interpolated into SQL.
+ * An `anon` caller has no identity, so a policy whose filter uses a
+ * placeholder denies anon outright (403).
+ */
+export const AUTH_PLACEHOLDERS = ["$auth.uid", "$auth.email"] as const;
+export type AuthPlaceholder = (typeof AUTH_PLACEHOLDERS)[number];
+
+export function isAuthPlaceholder(value: string): value is AuthPlaceholder {
+  return (AUTH_PLACEHOLDERS as readonly string[]).includes(value);
+}
+
+/**
+ * Resolve a stored `filter_value` to the literal value a row must
+ * match. A placeholder is replaced with the caller's verified
+ * identity; anything else is returned unchanged (a static literal).
+ * Throws 403 when a placeholder cannot be resolved — e.g. an anon
+ * caller against a `$auth.uid` policy — instead of silently matching
+ * nothing or everything.
+ */
+export function resolveFilterValue(
+  filterValue: string,
+  identity?: EndUserIdentity | null,
+): string {
+  if (filterValue === "$auth.uid") {
+    if (!identity) {
+      throw new ApiError(
+        403,
+        "row-level policy requires an authenticated user ($auth.uid)",
+      );
+    }
+    return identity.userId;
+  }
+  if (filterValue === "$auth.email") {
+    if (!identity) {
+      throw new ApiError(
+        403,
+        "row-level policy requires an authenticated user ($auth.email)",
+      );
+    }
+    return identity.email;
+  }
+  return filterValue;
+}
 
 async function getPolicies(
   ref: string,
@@ -35,11 +86,20 @@ async function getPolicies(
 /**
  * Enforce row-level policies for one auto-REST operation.
  * - role "service" (project API key / console JWT) always bypasses.
- * - No policy for (table, role, operation) = open (the v0.1 behaviour).
+ * - No policy for (table, role, operation) = DENIED (403). This is the
+ *   post-015 default: tables are closed until the project owner adds
+ *   an explicit policy. (Migration 015 seeds an explicit allow-all
+ *   policy for every table that already existed, so pre-existing
+ *   projects keep working; tables created after 015 start closed.)
  * - A deny policy (allowed=false) rejects with 403.
  * - An allow policy with a filter only permits rows whose filter_column
- *   equals filter_value; `row` is the row being written/read (null for a
- *   list read — the caller adds the filter to the SQL instead).
+ *   equals the resolved filter_value (`row` is the row being
+ *   written/read; null for a list read — the caller adds the filter to
+ *   the SQL instead via policyFilterWhere).
+ * - `identity` is the verified end-user from requireProjectAccess
+ *   (undefined for anon/service). Callers that cannot supply it (batch,
+ *   realtime, GraphQL) pass nothing: a placeholder filter then denies,
+ *   i.e. fail-closed.
  */
 export async function checkPolicy(
   ref: string,
@@ -47,17 +107,24 @@ export async function checkPolicy(
   role: ProjectRole,
   operation: RlsOperation,
   row?: Record<string, unknown> | null,
+  identity?: EndUserIdentity | null,
 ): Promise<void> {
   if (role === "service") return;
   const policies = await getPolicies(ref, table, role, operation);
-  if (policies.length === 0) return; // no policy = open
+  if (policies.length === 0) {
+    throw new ApiError(
+      403,
+      `no row-level policy for role ${role} ${operation} on ${table}: access denied by default`,
+    );
+  }
   const policy = policies[0];
   if (!policy.allowed) {
     throw new ApiError(403, `row-level policy denies ${operation} for role ${role} on ${table}`);
   }
   if (policy.filter_column && row) {
+    const expected = resolveFilterValue(policy.filter_value ?? "", identity);
     const val = row[policy.filter_column];
-    if (String(val ?? "") !== String(policy.filter_value ?? "")) {
+    if (String(val ?? "") !== String(expected)) {
       throw new ApiError(
         403,
         `row-level policy denies ${operation} for role ${role} on ${table} (filter ${policy.filter_column}=${policy.filter_value})`,
@@ -66,23 +133,36 @@ export async function checkPolicy(
   }
 }
 
-/** Extra WHERE clause (with params) a list read must satisfy for this role. */
+/**
+ * Extra WHERE clause (with params) a list read must satisfy for this role.
+ * The filter value — literal or resolved `$auth.*` placeholder — is
+ * appended to `params` and referenced as `$n`, never interpolated.
+ * Throws 403 when there is no policy (default deny), when the policy
+ * denies, or when a placeholder cannot be resolved for this caller.
+ */
 export async function policyFilterWhere(
   ref: string,
   table: string,
   role: ProjectRole,
   operation: RlsOperation,
   params: unknown[],
+  identity?: EndUserIdentity | null,
 ): Promise<string> {
   if (role === "service") return "";
   const policies = await getPolicies(ref, table, role, operation);
-  if (policies.length === 0) return "";
+  if (policies.length === 0) {
+    throw new ApiError(
+      403,
+      `no row-level policy for role ${role} ${operation} on ${table}: access denied by default`,
+    );
+  }
   const policy = policies[0];
   if (!policy.allowed) {
     throw new ApiError(403, `row-level policy denies ${operation} for role ${role} on ${table}`);
   }
   if (policy.filter_column) {
-    params.push(policy.filter_value);
+    const expected = resolveFilterValue(policy.filter_value ?? "", identity);
+    params.push(expected);
     return `${qi(policy.filter_column)} = $${params.length}`;
   }
   return "";
@@ -125,6 +205,14 @@ export function registerPolicyRoutes(app: FastifyInstance): void {
       typeof body.filter_value === "string" ? body.filter_value : null;
     if (filterColumn && filterValue === null)
       throw badRequest("filter_value is required when filter_column is set");
+    // A `$`-prefixed filter_value is a caller-identity placeholder, not
+    // a literal: only the documented ones are accepted, so a typo can
+    // never silently become a literal that matches nothing (or, worse,
+    // a value an attacker controls).
+    if (filterValue !== null && filterValue.startsWith("$") && !isAuthPlaceholder(filterValue))
+      throw badRequest(
+        `unknown placeholder in filter_value: ${filterValue} (allowed: ${AUTH_PLACEHOLDERS.join(", ")})`,
+      );
     const { rows } = await pool.query(
       `INSERT INTO forge.table_policies
          (project_ref, table_name, role, operation, allowed, filter_column, filter_value)

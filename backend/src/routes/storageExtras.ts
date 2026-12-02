@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import * as crypto from "crypto";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { pipeline } from "stream/promises";
 import { pool } from "../db";
@@ -20,6 +21,7 @@ import {
   resolveRoleOptional,
   getStoragePolicy,
   signSignedUrl,
+  storage,
 } from "./storage";
 
 export function forbidden(msg = "forbidden"): ApiError {
@@ -101,8 +103,8 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     if (!Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 7 * 24 * 3600) {
       throw badRequest("expires_in must be an integer between 1 and 604800 seconds");
     }
-    const abs = path.join(bucketDir(ref, bucket), filePath);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    // Existence goes through the storage driver (disk or S3).
+    if (!(await storage.exists(ref, bucket, filePath))) {
       throw notFound("file not found");
     }
     const expires = Math.floor(Date.now() / 1000) + expiresIn;
@@ -376,11 +378,16 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
         );
         throw badRequest(`missing chunks: ${missing.join(",")}`);
       }
-      const dir = bucketDir(ref, bucket);
-      fs.mkdirSync(dir, { recursive: true });
-      const target = path.join(dir, safeRelPath(up.path));
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const out = fs.createWriteStream(target);
+      // Assemble the chunks into a local temp file first (chunk staging
+      // is always local scratch, even with the S3 driver — an
+      // interrupted assembly just leaves temp files behind), then store
+      // the result through the active storage driver (disk or S3).
+      // Resumable completion always overwrites the target path.
+      const tmpTarget = path.join(
+        os.tmpdir(),
+        `forgebase-assemble-${id}-${Date.now()}`,
+      );
+      const out = fs.createWriteStream(tmpTarget);
       try {
         for (let i = 0; i < total; i++) {
           const chunkPath = path.join(uploadChunksDir(ref, id), `${i}.chunk`);
@@ -394,13 +401,21 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
         out.on("finish", resolve);
         out.on("error", reject);
       });
-      const size = fs.statSync(target).size;
+      const size = fs.statSync(tmpTarget).size;
       if (size !== Number(up.total_size)) {
-        fs.rmSync(target, { force: true });
+        fs.rmSync(tmpTarget, { force: true });
         throw badRequest(
           `assembled file is ${size} bytes, expected ${up.total_size}`,
         );
       }
+      await storage.put(
+        ref,
+        bucket,
+        safeRelPath(up.path),
+        fs.createReadStream(tmpTarget),
+        up.mime,
+      );
+      fs.rmSync(tmpTarget, { force: true });
       await pool.query(
         `INSERT INTO forge.files (project_ref, bucket, path, size, mime)
          VALUES ($1,$2,$3,$4,$5)
@@ -609,15 +624,13 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     if (b.rows.length === 0) {
       return s3Error(reply, 404, "NoSuchBucket", `bucket not found: ${bucket}`);
     }
-    const dir = bucketDir(project.ref, bucket);
-    fs.mkdirSync(dir, { recursive: true });
-    const target = path.join(dir, key);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, body);
     const mime =
       (typeof req.headers["content-type"] === "string" &&
         req.headers["content-type"].split(";")[0]) ||
       mimeFor(key);
+    // Stored through the active driver (disk or S3). Like real S3,
+    // PutObject always overwrites the same key.
+    await storage.put(project.ref, bucket, key, body, mime);
     await pool.query(
       `INSERT INTO forge.files (project_ref, bucket, path, size, mime)
        VALUES ($1,$2,$3,$4,$5)
@@ -638,20 +651,17 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
       "SELECT mime, size FROM forge.files WHERE project_ref = $1 AND bucket = $2 AND path = $3",
       [project.ref, bucket, key],
     );
-    const abs = path.join(bucketDir(project.ref, bucket), key);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    const obj = await storage.get(project.ref, bucket, key);
+    if (!obj) {
       return s3Error(reply, 404, "NoSuchKey", `object not found: ${key}`);
     }
     const mime = meta.rows[0]?.mime || mimeFor(key);
     reply.header("Content-Type", mime);
-    reply.header("Content-Length", fs.statSync(abs).size);
-    reply.header(
-      "ETag",
-      `"${crypto.createHash("md5").update(fs.readFileSync(abs)).digest("hex")}"`,
-    );
+    reply.header("Content-Length", obj.size);
+    if (obj.etag) reply.header("ETag", obj.etag);
     // HeadObject: Fastify auto-registers HEAD for this GET route.
     if (req.method === "HEAD") return reply.code(200).send();
-    return reply.send(fs.createReadStream(abs));
+    return reply.send(obj.stream);
   });
 
   // DELETE /s3/v1/:ref/:bucket/* — DeleteObject
@@ -659,8 +669,7 @@ export function registerStorageExtrasRoutes(app: FastifyInstance): void {
     const { ref, bucket } = req.params as { ref: string; bucket: string; "*": string };
     const key = safeRelPath((req.params as { "*": string })["*"] || "");
     const project = await requireS3Auth(req, ref, Buffer.alloc(0));
-    const abs = path.join(bucketDir(project.ref, bucket), key);
-    if (fs.existsSync(abs)) fs.rmSync(abs, { force: true });
+    await storage.remove(project.ref, bucket, key);
     await pool.query(
       "DELETE FROM forge.files WHERE project_ref = $1 AND bucket = $2 AND path = $3",
       [project.ref, bucket, key],

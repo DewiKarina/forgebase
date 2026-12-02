@@ -5,7 +5,8 @@ import * as uuidLib from "uuid";
 import dayjs from "dayjs";
 import { pool } from "../db";
 import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
-import { badRequest, notFound, isValidIdent } from "../util";
+import type { ProjectRole } from "../auth";
+import { ApiError, badRequest, notFound, isValidIdent } from "../util";
 import { config } from "../env";
 import { getProjectSecrets } from "./secrets";
 import { assertPublicUrl, BlockedFetchError } from "../ssrf";
@@ -35,6 +36,166 @@ function sandboxRequire(name: unknown): unknown {
 }
 
 export type FunctionTrigger = "manual" | "cron" | "hook";
+
+// ---------------------------------------------------------------------------
+// Per-function auth + methods (migration 014)
+// ---------------------------------------------------------------------------
+
+/** Minimum caller role that may invoke a function. Roles rank
+ *  anon < authenticated < service: a caller with a higher role may
+ *  always invoke a function that allows a lower one. */
+export type FunctionAuthRole = "anon" | "authenticated" | "service";
+
+export const FUNCTION_AUTH_ROLES: readonly FunctionAuthRole[] = [
+  "anon",
+  "authenticated",
+  "service",
+];
+
+/** HTTP methods a function may be configured to answer. */
+export const FUNCTION_METHODS = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+] as const;
+export type FunctionMethod = (typeof FUNCTION_METHODS)[number];
+
+const FUNCTION_ROLE_RANK: Record<ProjectRole, number> = {
+  anon: 0,
+  authenticated: 1,
+  service: 2,
+};
+
+/** Enforce a function's auth_role before any code runs. A caller whose
+ *  role ranks below the required one gets 403 (never 404: the function
+ *  exists, the caller is just not allowed to run it). */
+export function requireFunctionRole(required: FunctionAuthRole, caller: ProjectRole): void {
+  if (FUNCTION_ROLE_RANK[caller] < FUNCTION_ROLE_RANK[required]) {
+    throw new ApiError(
+      403,
+      `function requires role '${required}' (caller role: '${caller}')`,
+    );
+  }
+}
+
+/** Validate an auth_role from a deploy/config body. `undefined` means
+ *  "not supplied" (caller keeps the current value / default). */
+export function parseFunctionAuthRole(value: unknown): FunctionAuthRole | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "string" && (FUNCTION_AUTH_ROLES as readonly string[]).includes(value)) {
+    return value as FunctionAuthRole;
+  }
+  throw badRequest(
+    `invalid auth_role (expected one of: ${FUNCTION_AUTH_ROLES.join(", ")})`,
+  );
+}
+
+/** Validate a methods list from a deploy/config body. Values are
+ *  normalised to upper case and de-duplicated. `undefined` means
+ *  "not supplied" (caller keeps the current value / default). */
+export function parseFunctionMethods(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw badRequest("methods must be a non-empty array of HTTP method names");
+  }
+  const methods: string[] = [];
+  for (const m of value) {
+    if (typeof m !== "string") {
+      throw badRequest("methods must be a non-empty array of HTTP method names");
+    }
+    const upper = m.toUpperCase();
+    if (!(FUNCTION_METHODS as readonly string[]).includes(upper)) {
+      throw badRequest(
+        `invalid HTTP method '${m}' (allowed: ${FUNCTION_METHODS.join(", ")})`,
+      );
+    }
+    if (!methods.includes(upper)) methods.push(upper);
+  }
+  return methods;
+}
+
+/** What the invoked code sees about the HTTP request that triggered it
+ *  (in addition to `input`). `headers` excludes credentials
+ *  (authorization, apikey, cookie) — a function never needs the
+ *  caller's own key, and must not be able to log or leak it. */
+export interface FunctionRequestContext {
+  method: string;
+  query: Record<string, unknown>;
+  headers: Record<string, string>;
+}
+
+const SENSITIVE_REQUEST_HEADERS = new Set(["authorization", "apikey", "cookie"]);
+
+export function buildFunctionRequestContext(
+  method: string,
+  query: unknown,
+  headers: Record<string, string | string[] | undefined>,
+): FunctionRequestContext {
+  const safeHeaders: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (SENSITIVE_REQUEST_HEADERS.has(name.toLowerCase())) continue;
+    if (typeof value === "string") safeHeaders[name] = value;
+  }
+  const safeQuery: Record<string, unknown> = {};
+  if (query && typeof query === "object") {
+    for (const [k, v] of Object.entries(query as Record<string, unknown>)) {
+      safeQuery[k] = v;
+    }
+  }
+  return { method: method.toUpperCase(), query: safeQuery, headers: safeHeaders };
+}
+
+export interface FunctionHttpResult {
+  status: number;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Map a function's return value to the HTTP response of the invoke
+ * route. Two shapes are understood:
+ *  - a response envelope `{ status?, headers?, body }` — the `body`
+ *    key must be present AND at least one of `status`/`headers`, so a
+ *    plain data object that happens to carry a `body` field is sent
+ *    as data, not mistaken for an envelope;
+ *  - anything else — sent as the response body with status 200.
+ * `undefined` becomes a null body. An envelope with an invalid
+ * status (not an integer 100-599) or non-string header values throws,
+ * answered as 500 by the invoke route.
+ */
+export function normalizeFunctionResult(result: unknown): FunctionHttpResult {
+  if (result === undefined) return { status: 200, headers: {}, body: null };
+  if (isRecord(result) && "body" in result && ("status" in result || "headers" in result)) {
+    const status = result.status === undefined ? 200 : result.status;
+    if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+      throw new Error(
+        `invalid response status: ${String(status)} (expected an integer 100-599)`,
+      );
+    }
+    const headers: Record<string, string> = {};
+    if (result.headers !== undefined) {
+      if (!isRecord(result.headers)) {
+        throw new Error("invalid response headers: expected an object of string values");
+      }
+      for (const [name, value] of Object.entries(result.headers)) {
+        if (typeof value !== "string") {
+          throw new Error(`invalid response header '${name}': value must be a string`);
+        }
+        headers[name] = value;
+      }
+    }
+    return { status, headers, body: result.body ?? null };
+  }
+  return { status: 200, headers: {}, body: result };
+}
 
 export interface CapturedLog {
   level: "log" | "error" | "warn" | "info" | "debug";
@@ -90,6 +251,13 @@ function scrubSecrets(message: string, secrets: Record<string, string>): string 
  * server secrets (read server-side from forge.project_secrets) so edge
  * functions can use per-site credentials without the values ever
  * travelling over HTTP. `ctx.trigger` is 'manual', 'cron' or 'hook'.
+ * `ctx.method` / `ctx.query` / `ctx.headers` describe the HTTP request
+ * that invoked the function (method defaults to 'POST' for cron and
+ * hook invocations, which have no HTTP request; headers never carry
+ * credentials). The function may return a response envelope
+ * `{ status?, headers?, body }` to control the invoke route's HTTP
+ * status and headers (see normalizeFunctionResult); any other return
+ * value is sent as the body with status 200.
  * Execution is bounded by EDGE_FUNCTION_TIMEOUT_MS
  * (default 30 s): a hung function is aborted, never left running.
  * Console output is captured per invocation (never printed to the
@@ -104,6 +272,7 @@ async function runFunction(
   code: string,
   input: unknown,
   trigger: FunctionTrigger = "manual",
+  reqCtx?: FunctionRequestContext,
 ): Promise<{ result: unknown; logs: CapturedLog[]; invocationId: string }> {
   const baseUrl = `http://127.0.0.1:${config.port}`;
   const allowedPrefix = `${baseUrl}/api/v1/${ref}/`;
@@ -185,7 +354,15 @@ async function runFunction(
     debug: (...args: unknown[]) => pushLog("debug", args),
   };
 
-  const ctx = { project: ref, baseUrl, secrets, trigger };
+  const ctx = {
+    project: ref,
+    baseUrl,
+    secrets,
+    trigger,
+    method: reqCtx?.method ?? "POST",
+    query: reqCtx?.query ?? {},
+    headers: reqCtx?.headers ?? {},
+  };
   const sandbox: Record<string, unknown> = {
     console: sandboxConsole,
     fetch: sandboxFetch,
@@ -303,6 +480,7 @@ async function invokeAndRecord(
   code: string,
   input: unknown,
   trigger: FunctionTrigger,
+  reqCtx?: FunctionRequestContext,
 ): Promise<unknown> {
   const startedAt = new Date();
   try {
@@ -312,6 +490,7 @@ async function invokeAndRecord(
       code,
       input,
       trigger,
+      reqCtx,
     );
     await recordInvocation(ref, slug, invocationId, trigger, logs, "success", null, startedAt);
     return result;
@@ -336,6 +515,43 @@ async function invokeAndRecord(
       startedAt,
     );
     throw err;
+  }
+}
+
+interface FunctionInvokeRow {
+  code: string;
+  auth_role: FunctionAuthRole;
+  methods: string[];
+}
+
+/**
+ * Load a function's code plus its invoke config (migration 014). If
+ * the 014 columns do not exist yet (migration not applied), fall back
+ * to the pre-014 behaviour — any role may invoke, POST only — so
+ * already-deployed functions keep working through the upgrade.
+ */
+async function loadFunctionForInvoke(
+  ref: string,
+  slug: string,
+): Promise<FunctionInvokeRow | null> {
+  try {
+    const { rows } = await pool.query(
+      "SELECT code, auth_role, methods FROM forge.functions WHERE project_ref = $1 AND slug = $2",
+      [ref, slug],
+    );
+    if (rows.length === 0) return null;
+    return {
+      code: rows[0].code as string,
+      auth_role: (rows[0].auth_role as FunctionAuthRole) ?? "anon",
+      methods: (rows[0].methods as string[]) ?? ["POST"],
+    };
+  } catch {
+    const { rows } = await pool.query(
+      "SELECT code FROM forge.functions WHERE project_ref = $1 AND slug = $2",
+      [ref, slug],
+    );
+    if (rows.length === 0) return null;
+    return { code: rows[0].code as string, auth_role: "anon", methods: ["POST"] };
   }
 }
 
@@ -550,9 +766,13 @@ function parsePagination(req: { query?: unknown }): {
 }
 
 export function registerFunctionRoutes(app: FastifyInstance): void {
-  // POST /functions/v1/:ref (console) {slug, code} — deploy (upsert).
+  // POST /functions/v1/:ref (console) {slug, code, auth_role?, methods?} — deploy (upsert).
   // Every deploy appends a version row (5.7); the version number is
   // returned so the dashboard can show the history.
+  // auth_role (default 'anon') is the minimum caller role that may
+  // invoke the function; methods (default ['POST']) are the HTTP
+  // methods the function answers. Both are stored per function
+  // (migration 014) and enforced in the invoke route below.
   app.post("/functions/v1/:ref", async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const { user } = await requireConsoleProject(req, ref);
@@ -562,15 +782,19 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       throw badRequest("code required");
     const slug = body.slug as string;
     const code = body.code as string;
+    const authRole = parseFunctionAuthRole(body.auth_role) ?? "anon";
+    const methods = parseFunctionMethods(body.methods) ?? ["POST"];
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
       const { rows } = await client.query(
-        `INSERT INTO forge.functions (project_ref, slug, code)
-         VALUES ($1,$2,$3)
-         ON CONFLICT (project_ref, slug) DO UPDATE SET code = EXCLUDED.code, updated_at = now()
-         RETURNING slug, updated_at`,
-        [ref, slug, code],
+        `INSERT INTO forge.functions (project_ref, slug, code, auth_role, methods)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (project_ref, slug) DO UPDATE
+           SET code = EXCLUDED.code, auth_role = EXCLUDED.auth_role,
+               methods = EXCLUDED.methods, updated_at = now()
+         RETURNING slug, auth_role, methods, updated_at`,
+        [ref, slug, code, authRole, methods],
       );
       const ver = await client.query(
         "SELECT COALESCE(MAX(version), 0) AS max_v FROM forge.function_versions WHERE project_ref = $1 AND slug = $2",
@@ -597,7 +821,7 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
     const { rows } = await pool.query(
-      `SELECT f.slug, f.updated_at,
+      `SELECT f.slug, f.auth_role, f.methods, f.updated_at,
               (SELECT MAX(version) FROM forge.function_versions v
                 WHERE v.project_ref = f.project_ref AND v.slug = f.slug) AS version,
               (SELECT cron FROM forge.function_schedules s
@@ -606,6 +830,39 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
       [ref],
     );
     return rows;
+  });
+
+  // POST /functions/v1/:ref/:slug/config (console) {auth_role?, methods?} —
+  // change a function's invoke config without redeploying its code.
+  // At least one of auth_role / methods must be supplied. The code and
+  // version history are untouched.
+  app.post("/functions/v1/:ref/:slug/config", async (req, reply) => {
+    const { ref, slug } = req.params as { ref: string; slug: string };
+    await requireConsoleProject(req, ref);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const authRole = parseFunctionAuthRole(body.auth_role);
+    const methods = parseFunctionMethods(body.methods);
+    if (authRole === undefined && methods === undefined) {
+      throw badRequest("nothing to update: supply auth_role and/or methods");
+    }
+    const sets: string[] = ["updated_at = now()"];
+    const args: unknown[] = [ref, slug];
+    if (authRole !== undefined) {
+      args.push(authRole);
+      sets.push(`auth_role = $${args.length}`);
+    }
+    if (methods !== undefined) {
+      args.push(methods);
+      sets.push(`methods = $${args.length}`);
+    }
+    const { rows } = await pool.query(
+      `UPDATE forge.functions SET ${sets.join(", ")}
+        WHERE project_ref = $1 AND slug = $2
+       RETURNING slug, auth_role, methods, updated_at`,
+      args,
+    );
+    if (rows.length === 0) throw notFound(`function not found: ${slug}`);
+    return reply.send(rows[0]);
   });
 
   // GET /functions/v1/:ref/schedules (console) — list all schedules + last/next run
@@ -790,39 +1047,72 @@ export function registerFunctionRoutes(app: FastifyInstance): void {
     return reply.code(204).send();
   });
 
-  // POST /functions/v1/:ref/:slug (api key) {…input} -> function result
-  app.post("/functions/v1/:ref/:slug", async (req, reply) => {
-    const { ref, slug } = req.params as { ref: string; slug: string };
-    const { project } = await requireProjectAccess(req, ref);
-    const { rows } = await pool.query(
-      "SELECT code FROM forge.functions WHERE project_ref = $1 AND slug = $2",
-      [ref, slug],
-    );
-    if (rows.length === 0) throw notFound(`function not found: ${slug}`);
-    const input = req.body ?? {};
-    try {
-      // Invocations through this route are 'manual' unless the caller
-      // is the auth-hook dispatcher (it sets x-forgebase-trigger: hook).
-      const trigger: FunctionTrigger =
-        req.headers["x-forgebase-trigger"] === "hook" ? "hook" : "manual";
-      const result = await invokeAndRecord(
-        ref,
-        slug,
-        project.apiKey,
-        rows[0].code as string,
-        input,
-        trigger,
-      );
-      return reply.send(result ?? null);
-    } catch (err) {
-      const msg = (err as Error).message || "function error";
-      // A refused fetch (SSRF block, unresolvable host) is the caller's
-      // mistake, not a server error: answer 400 with the reason named.
-      const status =
-        msg.startsWith("fetch blocked:") || msg.startsWith("fetch failed:")
-          ? 400
-          : 500;
-      return reply.code(status).send({ error: `edge function failed: ${msg}` });
-    }
+  // /functions/v1/:ref/:slug (api key) — invoke. Accepts every method
+  // the function is configured for (default POST only):
+  //  - auth is enforced BEFORE the vm runs: requireProjectAccess
+  //    (401 without a valid key/token), then the function's auth_role
+  //    (403 when the caller role is too low), then the method list
+  //    (405 with an Allow header);
+  //  - input is the JSON body for POST/PUT/PATCH and the query string
+  //    for GET/DELETE/HEAD/OPTIONS; ctx.method / ctx.query /
+  //    ctx.headers carry the request details inside the function;
+  //  - the function may return a response envelope
+  //    { status?, headers?, body } to set the HTTP status and headers;
+  //    any other return value is sent with status 200.
+  // Server-side callers (cron ticker, auth hooks, MCP invoke) use the
+  // service key and POST, so per-function auth never blocks them —
+  // except a function whose methods list excludes POST, which a
+  // hook/cron cannot call by design. Note: an OPTIONS request may be
+  // answered by the CORS preflight handler before it reaches this
+  // route, so configuring OPTIONS rarely has a visible effect.
+  app.route({
+    method: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+    url: "/functions/v1/:ref/:slug",
+    handler: async (req, reply) => {
+      const { ref, slug } = req.params as { ref: string; slug: string };
+      const { project, role } = await requireProjectAccess(req, ref);
+      const fn = await loadFunctionForInvoke(ref, slug);
+      if (!fn) throw notFound(`function not found: ${slug}`);
+      requireFunctionRole(fn.auth_role, role);
+      const method = (req.method || "GET").toUpperCase();
+      if (!fn.methods.includes(method)) {
+        return reply
+          .code(405)
+          .header("Allow", fn.methods.join(", "))
+          .send({ error: `method ${method} not allowed for function '${slug}'` });
+      }
+      const isBodyMethod = method === "POST" || method === "PUT" || method === "PATCH";
+      const input = isBodyMethod ? (req.body ?? {}) : (req.query ?? {});
+      try {
+        // Invocations through this route are 'manual' unless the caller
+        // is the auth-hook dispatcher (it sets x-forgebase-trigger: hook).
+        const trigger: FunctionTrigger =
+          req.headers["x-forgebase-trigger"] === "hook" ? "hook" : "manual";
+        const reqCtx = buildFunctionRequestContext(method, req.query, req.headers);
+        const result = await invokeAndRecord(
+          ref,
+          slug,
+          project.apiKey,
+          fn.code,
+          input,
+          trigger,
+          reqCtx,
+        );
+        const { status, headers, body } = normalizeFunctionResult(result);
+        if (method === "HEAD") {
+          return reply.code(status).headers(headers).send();
+        }
+        return reply.code(status).headers(headers).send(body ?? null);
+      } catch (err) {
+        const msg = (err as Error).message || "function error";
+        // A refused fetch (SSRF block, unresolvable host) is the caller's
+        // mistake, not a server error: answer 400 with the reason named.
+        const status =
+          msg.startsWith("fetch blocked:") || msg.startsWith("fetch failed:")
+            ? 400
+            : 500;
+        return reply.code(status).send({ error: `edge function failed: ${msg}` });
+      }
+    },
   });
 }

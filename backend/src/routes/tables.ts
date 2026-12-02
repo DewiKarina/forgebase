@@ -289,7 +289,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/tables/:table?limit&offset&order&select&<col>=eq.<val>
   app.get("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const { role, user } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const q = req.query as Record<string, string | string[] | undefined>;
@@ -354,7 +354,9 @@ export function registerTableRoutes(app: FastifyInstance): void {
       where.push(`(${searchCols.join(" OR ")})`);
     }
     // Row-level policy filter (anon/authenticated only; service bypasses).
-    const policyWhere = await policyFilterWhere(ref, table, role, "select", params);
+    // The verified end-user identity is passed so `$auth.*` placeholders
+    // in the policy resolve to this caller — never to a client value.
+    const policyWhere = await policyFilterWhere(ref, table, role, "select", params, user);
     if (policyWhere) where.push(policyWhere);
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const tbl = `${qi(schema(ref))}.${qi(table)}`;
@@ -381,11 +383,11 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // POST /api/v1/:ref/tables/:table (api key) -> row
   app.post("/api/v1/:ref/tables/:table", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const { role, user } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
-    await checkPolicy(ref, table, role, "insert", body);
+    await checkPolicy(ref, table, role, "insert", body, user);
     await checkColumnWrite(ref, table, role, Object.keys(body));
     const byName = new Map(cols.map((c) => [c.name, c]));
     const names: string[] = [];
@@ -420,7 +422,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // PATCH /api/v1/:ref/tables/:table?id=eq.<id> (api key) -> updated rows
   app.patch("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const { role, user } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -446,7 +448,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
       `SELECT * FROM ${qi(schema(ref))}.${qi(table)} ${checkWhere.sql}`,
       checkWhere.params,
     );
-    for (const row of target.rows) await checkPolicy(ref, table, role, "update", row);
+    for (const row of target.rows) await checkPolicy(ref, table, role, "update", row, user);
     const oldById = new Map(target.rows.map((r) => [String(r.id), r]));
     const sql = `UPDATE ${qi(schema(ref))}.${qi(table)} SET ${sets.join(", ")} ${where.sql} RETURNING *`;
     let rows: Record<string, unknown>[];
@@ -465,7 +467,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // DELETE /api/v1/:ref/tables/:table?id=eq.<id> (api key)
   app.delete("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role } = await requireProjectAccess(req, ref);
+    const { role, user } = await requireProjectAccess(req, ref);
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const params: unknown[] = [];
@@ -476,7 +478,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
       `SELECT * FROM ${qi(schema(ref))}.${qi(table)} ${where.sql}`,
       where.params,
     );
-    for (const row of target.rows) await checkPolicy(ref, table, role, "delete", row);
+    for (const row of target.rows) await checkPolicy(ref, table, role, "delete", row, user);
     const sql = `DELETE FROM ${qi(schema(ref))}.${qi(table)} ${where.sql} RETURNING *`;
     let rows: Record<string, unknown>[];
     try {

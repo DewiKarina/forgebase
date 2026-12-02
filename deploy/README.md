@@ -90,25 +90,84 @@ sides together.
 
 ## Persistent storage
 
-Storage files live on local disk (`STORAGE_DIR`, default
-`data/storage/` under the repo). That disk is **ephemeral on free
-hosted tiers**: Railway redeploys and Render free web services wipe
-it, so uploaded files are lost on redeploy. For permanent file
-storage, mount persistent disk at the storage path and set
-`STORAGE_DIR` to that mount:
+ForgeBase stores file bytes with one of two drivers, selected by
+`STORAGE_DRIVER` (`disk` or `s3`; when unset, `s3` is implied as soon
+as `S3_BUCKET` is set). File metadata (`forge.files`) always lives in
+Postgres, so listing/filtering works identically on both drivers.
+
+### Disk driver (default)
+
+Files live under `STORAGE_DIR` (default `data/storage/` under the
+repo). That disk is **ephemeral on free hosted tiers**: Railway
+redeploys and Render free web services wipe it, so uploaded files are
+lost on redeploy. For permanent file storage, mount persistent disk
+at the storage path and set `STORAGE_DIR` to that mount:
 
 - **Railway** — in the service settings, add a Volume, mount it (for
-  example at `/data/storage`), and set `STORAGE_DIR=/data/storage`.
-  Volumes are a paid feature on some plans; check the current Railway
-  pricing before promising persistence. This is not verified on a
-  live Railway volume by the project.
+  example at `/data/storage`), and set `STORAGE_DIR=/data/storage`
+  **plus `STORAGE_PERSISTENT=true`**. Volumes are a paid feature on
+  some plans; check the current Railway pricing before promising
+  persistence. This is not verified on a live Railway volume by the
+  project. (Volumes cannot be declared in `railway.json` — they are
+  created in the Railway dashboard / CLI.)
 - **Render** — attach a persistent disk to the web service (see the
   commented example in `render.yaml`: `mountPath: /data/storage`,
-  `sizeGB: 1`) and set `STORAGE_DIR=/data/storage`. Free services
-  cannot attach disks.
+  `sizeGB: 1`) and set `STORAGE_DIR=/data/storage` plus
+  `STORAGE_PERSISTENT=true`. Free services cannot attach disks.
 - **VPS** — the disk is yours; `STORAGE_DIR` persists across restarts
   and is included in `scripts/backup.sh` (`pg_dump` + archive of
-  `data/storage/`).
+  `data/storage/`). Set `STORAGE_PERSISTENT=true` as well when
+  `NODE_ENV=production`.
+
+**Startup guard:** with `NODE_ENV=production` and the disk driver,
+the server refuses to start unless the volume is declared persistent
+(`STORAGE_PERSISTENT=true`), the S3 driver is used instead, or the
+operator explicitly opts out with `ALLOW_EPHEMERAL_STORAGE=true`
+(throwaway deploys only — files WILL be lost on redeploy). Local/dev
+installs (`NODE_ENV` unset or anything else) are never blocked: a
+plain local disk just works. The server also proves `STORAGE_DIR` is
+writable at startup (write + delete a probe file) and fails with a
+clear message when it is not.
+
+### S3-compatible driver (recommended for hosted deploys)
+
+Set these (never commit the secret — use Railway Variables or your
+secret manager):
+
+```bash
+STORAGE_DRIVER=s3
+S3_ENDPOINT=https://s3.amazonaws.com        # or MinIO / R2 endpoint
+S3_BUCKET=forgebase-files
+S3_ACCESS_KEY=<access key>
+S3_SECRET_KEY=<secret key>
+S3_REGION=us-east-1                        # default; e.g. auto for R2
+# S3_FORCE_PATH_STYLE=true                 # default true, except on
+                                           # *.amazonaws.com endpoints
+```
+
+Objects are stored at `s3://<S3_BUCKET>/<project-ref>/<bucket>/<path>`
+via raw HTTPS + AWS Signature V4 (no extra dependency). Works with
+AWS S3, MinIO, Cloudflare R2 and any S3-compatible endpoint. Startup
+validates that all four settings are present; live connectivity is
+checked with `backend/test-storage-s3-stub.sh` (local stub) or by
+uploading a real file. The resumable-upload chunk staging and the
+image-transform cache stay on local scratch disk even with the S3
+driver — they are regenerable and never the source of truth.
+
+### Overwrite uploads
+
+By default an upload never clobbers: uploading `hello.txt` twice
+stores `hello.txt` and `hello-2.txt`. Pass `?overwrite=true` on the
+multipart upload endpoint to replace the same name instead:
+
+```bash
+curl -X POST "$BASE/storage/v1/$REF/buckets/files/upload?overwrite=true" \
+  -H "apikey: $APIKEY" -F "file=@hello.txt"
+```
+
+The S3-compatibility `PUT /s3/v1/:ref/:bucket/*` endpoint always
+overwrites, like real S3. Resumable-upload completion also always
+overwrites its target path.
 
 ## Backup
 

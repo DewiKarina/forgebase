@@ -56,11 +56,18 @@ export default function ProjectSettings({ project, apiKey, anonKey, onKeysSaved 
     setSettingsError(null);
     setSettingsMsg('');
     try {
+      // The Google client secret is write-only: only send it when the
+      // user typed a new one, otherwise leave the stored value alone
+      // (the GET response masks it as null, which must not be echoed).
+      const body: Record<string, unknown> = { ...settings };
+      if (googleSecret.trim()) body.google_client_secret = googleSecret.trim();
+      else delete body.google_client_secret;
       const saved = await api<ProjectSettings>(`/api/v1/${project.ref}/settings`, {
         method: 'PUT',
-        body: settings,
+        body,
       });
       setSettings(saved);
+      setGoogleSecret('');
       setSettingsMsg('Settings saved — they are enforced immediately.');
     } catch (err) {
       setSettingsError(err instanceof Error ? err.message : 'Failed to save settings');
@@ -68,6 +75,30 @@ export default function ProjectSettings({ project, apiKey, anonKey, onKeysSaved 
       setSavingSettings(false);
     }
   }
+
+  // Google sign-in for end users (per-project OAuth client). The exact
+  // callback URI to register in Google Cloud Console comes from
+  // GET /auth/:ref/google/url, so the dashboard never guesses it.
+  const [googleSecret, setGoogleSecret] = useState('');
+  const [callbackUri, setCallbackUri] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!settings?.google_oauth_enabled || !settings.google_client_id) {
+      setCallbackUri(null);
+      return;
+    }
+    let cancelled = false;
+    api<{ url: string; redirect_uri: string }>(`/auth/${project.ref}/google/url`)
+      .then((res) => {
+        if (!cancelled) setCallbackUri(res.redirect_uri);
+      })
+      .catch(() => {
+        if (!cancelled) setCallbackUri(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.google_oauth_enabled, settings?.google_client_id, project.ref]);
 
   // IP allowlist (6.3): per-project list of allowed client IPs / CIDRs.
   // Empty list = no restriction. Enforced on the project API routes and
@@ -426,6 +457,87 @@ export default function ProjectSettings({ project, apiKey, anonKey, onKeysSaved 
             </div>
             <Button variant="secondary" onClick={saveSettings} disabled={savingSettings}>
               {savingSettings ? 'Saving…' : 'Save auth settings'}
+            </Button>
+          </div>
+        ) : null}
+      </Card>
+
+      <Card>
+        <h2 className="mb-1 text-sm font-semibold text-zinc-100">Google sign-in (end users)</h2>
+        <p className="mb-3 text-xs leading-relaxed text-zinc-500">
+          Let end users sign in with Google using this project&apos;s own OAuth client (
+          <code className="font-mono">GET /auth/{project.ref}/google/url</code> and{' '}
+          <code className="font-mono">/auth/{project.ref}/google/callback</code>). Google users are
+          created in this project&apos;s user list with their Google account linked, and get a
+          normal end-user JWT. This is separate from the console&apos;s own Google sign-in.
+        </p>
+        <ErrorBox error={settingsError} />
+        {settingsMsg && <p className="mb-3 text-sm text-emerald-300">{settingsMsg}</p>}
+        {settingsLoading ? (
+          <Spinner label="Loading settings…" />
+        ) : settings ? (
+          <div className="space-y-3">
+            <label className="flex items-center gap-2 text-sm text-zinc-300">
+              <input
+                type="checkbox"
+                checked={settings.google_oauth_enabled}
+                onChange={(e) => setSettings({ ...settings, google_oauth_enabled: e.target.checked })}
+              />
+              Enable Google sign-in for end users
+            </label>
+            <div>
+              <label className={labelCls} htmlFor="settings-google-client-id">Google OAuth client ID</label>
+              <Input
+                id="settings-google-client-id"
+                value={settings.google_client_id ?? ''}
+                onChange={(e) =>
+                  setSettings({ ...settings, google_client_id: e.target.value || null })
+                }
+                placeholder="123456789012-abcdefgh.apps.googleusercontent.com"
+                className="w-full"
+              />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="settings-google-client-secret">Google OAuth client secret</label>
+              <Input
+                id="settings-google-client-secret"
+                type="password"
+                value={googleSecret}
+                onChange={(e) => setGoogleSecret(e.target.value)}
+                placeholder={
+                  settings.google_client_secret_set
+                    ? 'Secret saved — leave empty to keep it'
+                    : 'Paste the client secret from Google Cloud Console'
+                }
+                className="w-full"
+              />
+              {settings.google_client_secret_set && (
+                <p className="mt-1 text-xs text-zinc-500">A client secret is stored (never shown again).</p>
+              )}
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="settings-google-redirect-uri">Callback URL override (optional)</label>
+              <Input
+                id="settings-google-redirect-uri"
+                value={settings.google_redirect_uri ?? ''}
+                onChange={(e) =>
+                  setSettings({ ...settings, google_redirect_uri: e.target.value || null })
+                }
+                placeholder="Empty = default callback URL below"
+                className="w-full"
+              />
+            </div>
+            {callbackUri && (
+              <div>
+                <span className="text-xs text-zinc-500">Callback URL — register exactly this in Google Cloud Console:</span>
+                <div className="mt-1 flex items-center gap-1">
+                  <code className="rounded bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 break-all">{callbackUri}</code>
+                  <CopyButton text={callbackUri} />
+                </div>
+              </div>
+            )}
+            <Button variant="secondary" onClick={saveSettings} disabled={savingSettings}>
+              {savingSettings ? 'Saving…' : 'Save Google sign-in settings'}
             </Button>
           </div>
         ) : null}

@@ -388,6 +388,15 @@ export interface ProjectSettings {
   password_min_length: number;
   max_upload_bytes: number | null;
   default_bucket_public: boolean;
+  // Per-project Google sign-in for end users (GET /auth/:ref/google/url
+  // + /auth/:ref/google/callback). google_client_secret is write-only:
+  // GET returns null for it and reports google_client_secret_set instead;
+  // PUT omits it to keep the stored value, "" clears it.
+  google_oauth_enabled: boolean;
+  google_client_id: string | null;
+  google_client_secret: string | null;
+  google_client_secret_set?: boolean;
+  google_redirect_uri: string | null;
 }
 
 export interface InstanceInfo {

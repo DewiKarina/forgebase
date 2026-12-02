@@ -299,60 +299,545 @@ export interface ChangePayload<T = TableRow> {
   event: Exclude<RealtimeEvent, "*">;
   table: string;
   row: T;
+  /** Previous row for UPDATE/DELETE (null when the server has none). */
+  old_row?: T | null;
   truncated?: boolean;
 }
 
+/** A broadcast message delivered to a channel member. */
+export interface BroadcastPayload {
+  event: string;
+  payload: unknown;
+  from: string;
+  channel: string;
+}
+
+/** A presence event. `state` is always the full channel snapshot. */
+export interface PresencePayload {
+  event: "sync" | "join" | "leave";
+  channel: string;
+  state: Record<string, Record<string, unknown>>;
+  client_id?: string;
+}
+
+export type RealtimeStatus = "SUBSCRIBED" | "TIMED_OUT" | "CHANNEL_ERROR" | "CLOSED";
+
+export interface RealtimeChannelOptions {
+  /** Stable identity for presence. Defaults to a random id (kept across reconnects). */
+  clientId?: string;
+  /** Reconnect automatically after an unexpected close (default true). */
+  reconnect?: boolean;
+  /** First reconnect delay in ms (default 1000); doubles each attempt. */
+  reconnectBaseDelayMs?: number;
+  /** Cap for the reconnect delay in ms (default 30000). */
+  reconnectMaxDelayMs?: number;
+  /** Ping interval in ms (default 30000); 0 disables the keepalive. */
+  pingIntervalMs?: number;
+}
+
+interface QueuedSend {
+  raw: string;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+function randomClientId(): string {
+  try {
+    const c = globalThis.crypto as Crypto | undefined;
+    if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  } catch {
+    /* fall through */
+  }
+  return `client-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Realtime channel: Postgres Changes + Broadcast + Presence over one
+ * WebSocket (`/realtime/v1`), mirroring the server protocol in
+ * `backend/src/realtime.ts`.
+ *
+ * ```ts
+ * const ch = fb.channel("lobby")
+ *   .onBroadcast("message", ({ payload }) => console.log(payload))
+ *   .onPresence("sync", ({ state }) => console.log("online:", state))
+ *   .subscribe();
+ * await ch.send("message", { text: "halo" });
+ * await ch.track({ user: "ana" });
+ * ```
+ *
+ * `channel(name)` is one room: when change handlers (`on("INSERT" | …)`)
+ * are registered and `name` is a valid table name, `subscribe()` also
+ * subscribes to that table's changes (with the caller's token, so RLS
+ * applies); otherwise it only joins the broadcast room. Broadcast and
+ * presence always use the same socket, so one `subscribe()` covers all
+ * three. Messages sent while the socket is down are queued and flushed
+ * after reconnect (including the re-`track` of the last presence state).
+ */
 export class RealtimeChannel {
   private ws: WebSocket | null = null;
-  private handlers: Array<{ event: RealtimeEvent; cb: (p: ChangePayload) => void }> = [];
-  private queue: string[] = [];
+  private changeHandlers: Array<{ event: RealtimeEvent; cb: (p: ChangePayload) => void }> = [];
+  private broadcastHandlers: Array<{ event: string; cb: (p: BroadcastPayload) => void }> = [];
+  private presenceHandlers: Array<{
+    event: "sync" | "join" | "leave" | "*";
+    cb: (p: PresencePayload) => void;
+  }> = [];
+  private statusHandlers: Array<(status: RealtimeStatus) => void> = [];
+  private errorHandlers: Array<(err: { message: string; status?: number }) => void> = [];
+  private queue: QueuedSend[] = [];
+  private joined = false;
+  private tableSubscribed = false;
+  private statusEmitted = false;
+  private closed = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private myClientId: string;
+  private trackedState: Record<string, unknown> | null = null;
+  private presenceSnapshot: Record<string, Record<string, unknown>> = {};
+  private lastError: { message: string; status?: number } | null = null;
+  private lastPongAt: number | null = null;
+  private opts: Required<RealtimeChannelOptions>;
 
   constructor(
     private state: ClientState,
-    private table: string,
-  ) {}
+    private name: string,
+    opts: RealtimeChannelOptions = {},
+  ) {
+    this.myClientId = opts.clientId ?? randomClientId();
+    this.opts = {
+      clientId: this.myClientId,
+      reconnect: opts.reconnect ?? true,
+      reconnectBaseDelayMs: opts.reconnectBaseDelayMs ?? 1000,
+      reconnectMaxDelayMs: opts.reconnectMaxDelayMs ?? 30000,
+      pingIntervalMs: opts.pingIntervalMs ?? 30000,
+    };
+  }
 
+  /** This channel's stable client id (used as `from` and in presence). */
+  get clientId(): string {
+    return this.myClientId;
+  }
+
+  /** Last known full presence snapshot for this channel. */
+  presence(): Record<string, Record<string, unknown>> {
+    return { ...this.presenceSnapshot };
+  }
+
+  /** Alias of `presence()`. */
+  presenceState(): Record<string, Record<string, unknown>> {
+    return this.presence();
+  }
+
+  /** Last server error received on this channel, if any. */
+  get error(): { message: string; status?: number } | null {
+    return this.lastError;
+  }
+
+  /** Postgres change handler (INSERT / UPDATE / DELETE / "*"). */
   on(event: RealtimeEvent, cb: (payload: ChangePayload) => void): this {
-    this.handlers.push({ event, cb });
+    this.changeHandlers.push({ event, cb });
     return this;
   }
 
-  subscribe(): this {
-    const wsUrl = this.state.baseUrl.replace(/^http/, "ws") + "/realtime/v1";
-    const ws = new WebSocket(wsUrl);
-    this.ws = ws;
-    ws.onopen = () => {
-      const msg = JSON.stringify({
-        type: "subscribe",
-        project: this.state.ref,
-        table: this.table,
-      });
-      ws.send(msg);
-      for (const m of this.queue) ws.send(m);
-      this.queue = [];
-    };
-    ws.onmessage = (ev) => {
-      let payload: ChangePayload;
-      try {
-        payload = JSON.parse(String(ev.data)) as ChangePayload;
-      } catch {
-        return;
-      }
-      if (payload.table !== this.table) return;
-      for (const h of this.handlers) {
-        if (h.event === "*" || h.event === payload.event) h.cb(payload);
-      }
-    };
+  /** Broadcast handler for one event name, or "*" for every broadcast. */
+  onBroadcast(event: string, cb: (payload: BroadcastPayload) => void): this {
+    this.broadcastHandlers.push({ event, cb });
     return this;
   }
 
+  /** Presence handler for "sync" | "join" | "leave", or "*" for all. */
+  onPresence(
+    event: "sync" | "join" | "leave" | "*",
+    cb: (payload: PresencePayload) => void,
+  ): this {
+    this.presenceHandlers.push({ event, cb });
+    return this;
+  }
+
+  /** Status handler (SUBSCRIBED / CHANNEL_ERROR / CLOSED). */
+  onStatus(cb: (status: RealtimeStatus) => void): this {
+    this.statusHandlers.push(cb);
+    return this;
+  }
+
+  /** Server-error handler (e.g. private channel rejected, RLS 403). */
+  onError(cb: (err: { message: string; status?: number }) => void): this {
+    this.errorHandlers.push(cb);
+    return this;
+  }
+
+  /**
+   * Open the socket (or re-open after `unsubscribe()`), join the room
+   * and — when change handlers are registered — subscribe to the table.
+   * The current token (end-user JWT, else console JWT, else API key) is
+   * sent with both messages, so the socket is never forced to anon.
+   */
+  subscribe(cb?: (status: RealtimeStatus) => void): this {
+    if (cb) this.statusHandlers.push(cb);
+    this.closed = false;
+    this.connect();
+    return this;
+  }
+
+  /**
+   * Broadcast an event to every OTHER member of the channel (the server
+   * never echoes to the sender). Queued while offline; the promise
+   * resolves once the message is actually sent.
+   */
+  async send(event: string, payload: unknown = null): Promise<void> {
+    if (this.closed) throw new Error("channel is closed (unsubscribed)");
+    this.ensureConnected();
+    const raw = JSON.stringify({
+      type: "broadcast",
+      project: this.state.ref,
+      channel: this.name,
+      event,
+      payload,
+    });
+    return this.sendOrQueue(raw);
+  }
+
+  /** Alias of `send()` (Supabase-style name). */
+  async broadcast(event: string, payload: unknown = null): Promise<void> {
+    return this.send(event, payload);
+  }
+
+  /**
+   * Publish presence state for this channel (e.g. `{ user: "ana" }`).
+   * The state is re-published automatically after every reconnect.
+   * Pass `null` to stop tracking (see `untrack()`).
+   */
+  async track(state: Record<string, unknown> | null): Promise<void> {
+    if (this.closed) throw new Error("channel is closed (unsubscribed)");
+    this.trackedState = state;
+    this.ensureConnected();
+    const raw = JSON.stringify({
+      type: "track",
+      project: this.state.ref,
+      channel: this.name,
+      state,
+    });
+    return this.sendOrQueue(raw);
+  }
+
+  /** Stop tracking presence on this channel. */
+  async untrack(): Promise<void> {
+    return this.track(null);
+  }
+
+  /** Leave the room and the table subscription; stops reconnecting. */
   unsubscribe(): void {
+    if (this.closed && !this.ws) return;
+    this.closed = true;
+    this.clearReconnectTimer();
+    this.stopPing();
+    for (const item of this.queue) item.reject(new Error("channel closed"));
+    this.queue = [];
     try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: "leave", project: this.state.ref, channel: this.name }));
+        if (this.needsTableSubscribe()) {
+          this.ws.send(
+            JSON.stringify({ type: "unsubscribe", project: this.state.ref, table: this.name }),
+          );
+        }
+      }
       this.ws?.close();
     } catch {
       /* already closed */
     }
     this.ws = null;
+    this.joined = false;
+    this.tableSubscribed = false;
+    this.emitStatus("CLOSED");
+  }
+
+  // -- internals ---------------------------------------------------------
+
+  /** Token for the WS handshake: user JWT first, then console JWT, then API key. */
+  private authToken(): string | undefined {
+    return this.state.userToken ?? this.state.consoleToken ?? this.state.apiKey ?? undefined;
+  }
+
+  /** True when a table subscription is wanted (change handlers + table-like name). */
+  private needsTableSubscribe(): boolean {
+    return this.changeHandlers.length > 0 && /^[a-z0-9_]+$/.test(this.name);
+  }
+
+  private ensureConnected(): void {
+    if (!this.ws && !this.closed) this.connect();
+  }
+
+  private connect(): void {
+    if (this.closed || this.ws) return;
+    const wsUrl = this.state.baseUrl.replace(/^http/, "ws") + "/realtime/v1";
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+    this.joined = false;
+    this.tableSubscribed = false;
+    this.statusEmitted = false;
+
+    ws.onopen = () => {
+      this.reconnectAttempts = 0;
+      const token = this.authToken();
+      if (this.needsTableSubscribe()) {
+        ws.send(
+          JSON.stringify({
+            type: "subscribe",
+            project: this.state.ref,
+            table: this.name,
+            ...(token ? { token } : {}),
+          }),
+        );
+      }
+      ws.send(
+        JSON.stringify({
+          type: "join",
+          project: this.state.ref,
+          channel: this.name,
+          client_id: this.myClientId,
+          ...(token ? { token } : {}),
+        }),
+      );
+      if (this.trackedState) {
+        ws.send(
+          JSON.stringify({
+            type: "track",
+            project: this.state.ref,
+            channel: this.name,
+            state: this.trackedState,
+          }),
+        );
+      }
+      this.startPing();
+      // Queued broadcasts/tracks go out after the join (the server
+      // processes messages in order, so join is always handled first).
+      this.flushQueue();
+    };
+
+    ws.onmessage = (ev) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      this.dispatch(msg);
+    };
+
+    ws.onclose = () => {
+      if (this.ws === ws) this.ws = null;
+      this.joined = false;
+      this.tableSubscribed = false;
+      this.stopPing();
+      if (!this.closed && this.opts.reconnect) {
+        // Let callers know the socket dropped (e.g. so they can queue
+        // work until SUBSCRIBED fires again), then reconnect with backoff.
+        this.emitStatus("CHANNEL_ERROR");
+        this.scheduleReconnect();
+      }
+    };
+
+    ws.onerror = () => {
+      // The `close` event follows and drives the reconnect; nothing to
+      // do here besides not crashing on the error event.
+    };
+  }
+
+  private dispatch(msg: Record<string, unknown>): void {
+    const type = String(msg.type ?? "");
+    if (type === "subscribed") {
+      this.tableSubscribed = true;
+      this.maybeEmitSubscribed();
+      return;
+    }
+    if (type === "joined") {
+      this.joined = true;
+      if (typeof msg.client_id === "string" && msg.client_id) this.myClientId = msg.client_id;
+      this.flushQueue();
+      this.maybeEmitSubscribed();
+      return;
+    }
+    if (type === "pong") {
+      this.lastPongAt = Date.now();
+      return;
+    }
+    if (type === "error") {
+      const err = {
+        message: String(msg.error ?? "realtime error"),
+        status: typeof msg.status === "number" ? msg.status : undefined,
+      };
+      this.lastError = err;
+      for (const cb of this.errorHandlers) cb(err);
+      this.emitStatus("CHANNEL_ERROR");
+      return;
+    }
+    if (type === "change") {
+      const table = String(msg.table ?? "");
+      if (table !== this.name && `db:${table}` !== this.name) return;
+      const event = String(msg.event ?? "") as Exclude<RealtimeEvent, "*">;
+      if (event !== "INSERT" && event !== "UPDATE" && event !== "DELETE") return;
+      const payload: ChangePayload = {
+        event,
+        table,
+        row: (msg.row ?? null) as TableRow,
+        old_row: (msg.old_row as TableRow | null) ?? null,
+        ...(msg.truncated ? { truncated: true } : {}),
+      };
+      for (const h of this.changeHandlers) {
+        if (h.event === "*" || h.event === event) h.cb(payload);
+      }
+      return;
+    }
+    if (type === "broadcast") {
+      const channel = String(msg.channel ?? "");
+      const event = String(msg.event ?? "message");
+      // Database broadcast: a table change relayed on `db:<table>`.
+      // Surface it to change handlers too (with old_row intact).
+      if (channel.startsWith("db:")) {
+        const inner = (msg.payload ?? {}) as Record<string, unknown>;
+        const table = String(inner.table ?? channel.slice(3));
+        if ((table === this.name || channel === this.name) && inner.row !== undefined) {
+          if (event === "INSERT" || event === "UPDATE" || event === "DELETE") {
+            const change: ChangePayload = {
+              event,
+              table,
+              row: inner.row as TableRow,
+              old_row: (inner.old_row as TableRow | null) ?? null,
+            };
+            for (const h of this.changeHandlers) {
+              if (h.event === "*" || h.event === event) h.cb(change);
+            }
+          }
+        }
+      }
+      // Broadcasts carry no `table` field — they must NOT be dropped by
+      // the change filter above; they are dispatched here, by channel.
+      if (channel !== this.name) return;
+      const payload: BroadcastPayload = {
+        event,
+        payload: msg.payload ?? null,
+        from: String(msg.from ?? ""),
+        channel,
+      };
+      for (const h of this.broadcastHandlers) {
+        if (h.event === "*" || h.event === event) h.cb(payload);
+      }
+      return;
+    }
+    if (type === "presence") {
+      const channel = String(msg.channel ?? "");
+      if (channel !== this.name) return;
+      const event = String(msg.event ?? "sync") as "sync" | "join" | "leave";
+      if (event !== "sync" && event !== "join" && event !== "leave") return;
+      if (event === "sync") {
+        this.presenceSnapshot = (msg.state as Record<string, Record<string, unknown>>) ?? {};
+      } else if (typeof msg.client_id === "string") {
+        if (event === "join") {
+          this.presenceSnapshot[msg.client_id] =
+            (msg.state as Record<string, unknown>) ?? {};
+        } else {
+          delete this.presenceSnapshot[msg.client_id];
+        }
+      }
+      const payload: PresencePayload = {
+        event,
+        channel,
+        state: { ...this.presenceSnapshot },
+        ...(typeof msg.client_id === "string" ? { client_id: msg.client_id } : {}),
+      };
+      for (const h of this.presenceHandlers) {
+        if (h.event === "*" || h.event === event) h.cb(payload);
+      }
+      return;
+    }
+    // Unknown message types are ignored (e.g. future server extensions).
+  }
+
+  private maybeEmitSubscribed(): void {
+    if (this.statusEmitted || !this.joined) return;
+    if (this.needsTableSubscribe() && !this.tableSubscribed) return;
+    this.statusEmitted = true;
+    this.emitStatus("SUBSCRIBED");
+  }
+
+  private emitStatus(status: RealtimeStatus): void {
+    for (const cb of this.statusHandlers) {
+      try {
+        cb(status);
+      } catch {
+        /* a status callback must never break the channel */
+      }
+    }
+  }
+
+  private sendOrQueue(raw: string): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.joined) {
+      this.ws.send(raw);
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.queue.push({ raw, resolve, reject });
+      if (this.queue.length > 200) {
+        const dropped = this.queue.shift();
+        dropped?.reject(new Error("realtime send queue full"));
+      }
+    });
+  }
+
+  private flushQueue(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const pending = this.queue;
+    this.queue = [];
+    for (const item of pending) {
+      try {
+        this.ws.send(item.raw);
+        item.resolve();
+      } catch (err) {
+        item.reject(err as Error);
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer) return;
+    const delay = Math.min(
+      this.opts.reconnectBaseDelayMs * 2 ** this.reconnectAttempts,
+      this.opts.reconnectMaxDelayMs,
+    );
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private startPing(): void {
+    this.stopPing();
+    if (this.opts.pingIntervalMs <= 0) return;
+    this.pingTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          /* socket is going away; close/reconnect handles it */
+        }
+      }
+    }, this.opts.pingIntervalMs);
+  }
+
+  private stopPing(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
   }
 }
 
@@ -393,8 +878,8 @@ export class ForgeBaseClient {
     return new QueryBuilder<T>(this.state, table);
   }
 
-  channel(table: string): RealtimeChannel {
-    return new RealtimeChannel(this.state, table);
+  channel(table: string, opts?: RealtimeChannelOptions): RealtimeChannel {
+    return new RealtimeChannel(this.state, table, opts);
   }
 
   /** Set (or clear) the console JWT used by `client.console.*`. */
@@ -596,8 +1081,8 @@ export class FunctionsClient {
 export class RealtimeClient {
   constructor(private state: ClientState) {}
 
-  channel(table: string): RealtimeChannel {
-    return new RealtimeChannel(this.state, table);
+  channel(table: string, opts?: RealtimeChannelOptions): RealtimeChannel {
+    return new RealtimeChannel(this.state, table, opts);
   }
 }
 

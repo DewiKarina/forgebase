@@ -23,6 +23,24 @@ import { logAudit } from "./audit";
  *   default_bucket_public (bool, default false)
  *     Applied by the same hook to bucket creation when the request
  *     body has no explicit `public` flag.
+ *   google_oauth_enabled (bool, default false)
+ *     End-user Google sign-in for this project (GET /auth/:ref/google/url
+ *     and /auth/:ref/google/callback in googleAuth.ts). Off by default;
+ *     the routes answer 501 until it is on AND a client ID + secret are
+ *     set. The client secret is stored here but NEVER returned by the
+ *     GET settings endpoint (see the masking in the GET handler).
+ *   google_client_id (string|null, default null)
+ *     This project's own Google OAuth client ID (from Google Cloud
+ *     Console). The Google `sub` claim is pairwise per client ID, so a
+ *     per-project client also keeps end-user identities separate.
+ *   google_client_secret (string|null, default null)
+ *     This project's Google OAuth client secret. Write-only via PUT:
+ *     omit the field to keep the stored value, send "" to clear it.
+ *   google_redirect_uri (string|null, default null)
+ *     Override for the OAuth callback URL. Null = the default
+ *     `<public base URL>/auth/:ref/google/callback` — register exactly
+ *     that URI in Google Cloud Console. Only set this when the project
+ *     is reached through a different public URL than the instance's.
  */
 
 export interface ProjectSettings {
@@ -30,6 +48,10 @@ export interface ProjectSettings {
   password_min_length: number;
   max_upload_bytes: number | null;
   default_bucket_public: boolean;
+  google_oauth_enabled: boolean;
+  google_client_id: string | null;
+  google_client_secret: string | null;
+  google_redirect_uri: string | null;
 }
 
 export const DEFAULT_SETTINGS: ProjectSettings = {
@@ -37,6 +59,10 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
   password_min_length: 8,
   max_upload_bytes: null,
   default_bucket_public: false,
+  google_oauth_enabled: false,
+  google_client_id: null,
+  google_client_secret: null,
+  google_redirect_uri: null,
 };
 
 /** Read a project's settings, merged over the defaults. Never throws for a missing row/column. */
@@ -79,6 +105,44 @@ function validateSettingsPatch(
       throw badRequest("default_bucket_public must be a boolean");
     out.default_bucket_public = body.default_bucket_public;
   }
+  if (body.google_oauth_enabled !== undefined) {
+    if (typeof body.google_oauth_enabled !== "boolean")
+      throw badRequest("google_oauth_enabled must be a boolean");
+    out.google_oauth_enabled = body.google_oauth_enabled;
+  }
+  if (body.google_client_id !== undefined) {
+    const v = body.google_client_id;
+    if (v !== null && (typeof v !== "string" || v.length === 0 || v.length > 512))
+      throw badRequest("google_client_id must be null or a non-empty string (max 512 chars)");
+    out.google_client_id = v as string | null;
+  }
+  if (body.google_client_secret !== undefined) {
+    const v = body.google_client_secret;
+    // null = "no change" (a client echoing the GET response, which masks
+    // the secret as null, must not wipe it); "" clears the stored secret.
+    if (v === null) {
+      // no change — leave out of the patch
+    } else if (typeof v !== "string" || v.length > 1024) {
+      throw badRequest("google_client_secret must be a string (max 1024 chars); empty string clears it");
+    } else {
+      out.google_client_secret = v === "" ? null : (v as string);
+    }
+  }
+  if (body.google_redirect_uri !== undefined) {
+    const v = body.google_redirect_uri;
+    if (v !== null) {
+      if (typeof v !== "string" || v.length === 0 || v.length > 1024)
+        throw badRequest("google_redirect_uri must be null or a non-empty string (max 1024 chars)");
+      try {
+        const u = new URL(v);
+        if (u.protocol !== "https:" && u.protocol !== "http:")
+          throw new Error("not http(s)");
+      } catch {
+        throw badRequest("google_redirect_uri must be a valid http(s) URL");
+      }
+    }
+    out.google_redirect_uri = v as string | null;
+  }
   return out;
 }
 
@@ -120,17 +184,34 @@ export async function enforceStorageSettings(
   }
 }
 
+/** The settings as returned by the API: the Google client secret is
+ * write-only and never leaves the server; a stored secret is reported
+ * only as google_client_secret_set: true. */
+function maskSettings(settings: ProjectSettings): ProjectSettings & { google_client_secret_set: boolean } {
+  return {
+    ...settings,
+    google_client_secret: null,
+    google_client_secret_set: Boolean(settings.google_client_secret),
+  };
+}
+
 export function registerProjectSettingsRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/settings (console) — merged settings incl. defaults.
+  // The Google client secret is write-only: it is never returned (a
+  // stored secret is reported only as google_client_secret_set: true),
+  // so a console user with project access cannot read it back.
   app.get("/api/v1/:ref/settings", async (req) => {
     const { ref } = req.params as { ref: string };
     await requireConsoleProject(req, ref);
-    return getProjectSettings(ref);
+    return maskSettings(await getProjectSettings(ref));
   });
 
   // PUT /api/v1/:ref/settings (console) {allow_signup?, password_min_length?,
-  //   max_upload_bytes?, default_bucket_public?} — partial update, returns
-  // the merged settings.
+  //   max_upload_bytes?, default_bucket_public?, google_oauth_enabled?,
+  //   google_client_id?, google_client_secret?, google_redirect_uri?} —
+  //   partial update, returns the merged settings (with the Google client
+  //   secret masked — see the GET handler). Omit google_client_secret to
+  //   keep the stored value; send "" to clear it.
   app.put("/api/v1/:ref/settings", async (req) => {
     const { ref } = req.params as { ref: string };
     const { user } = await requireConsoleProject(req, ref);
@@ -144,8 +225,19 @@ export function registerProjectSettingsRoutes(app: FastifyInstance): void {
       JSON.stringify(merged),
       ref,
     ]);
-    await logAudit(user.email, "project.settings_update", ref, { settings: patch });
-    return merged;
+    await logAudit(user.email, "project.settings_update", ref, {
+      // Never log the Google client secret itself — only whether it was set/cleared.
+      settings: {
+        ...patch,
+        google_client_secret:
+          patch.google_client_secret === undefined
+            ? undefined
+            : patch.google_client_secret === null
+              ? "cleared"
+              : "set",
+      },
+    });
+    return maskSettings(merged);
   });
 }
 
