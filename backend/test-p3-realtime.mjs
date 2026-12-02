@@ -7,6 +7,10 @@
 //       tanpa duplikat (R2/R3 ditulis saat B mati, lewat A)
 //   M5  presence lintas instance (track di A terlihat di B)
 //   M6  endpoint `replay` mentah (since eksklusif, tanpa subscribe -> error)
+//   M7  dedup realtime pada tabel numeric/bigint (regresi bug live
+//       2026-12-02: insert/update diterima 2x karena jalur REST membawa
+//       numeric/bigint sebagai string sedangkan trigger to_jsonb sebagai
+//       number — canonical() harus menyamakan keduanya di dedupKey)
 //   R   regresi realtime Fase 2 (test-p2-rest-ws.mjs melawan instance B)
 //
 // Dijalankan oleh test-p3-realtime.sh (DB + migrasi + build SDK sudah
@@ -519,6 +523,120 @@ async function main() {
   try {
     wsC.close();
     wsD.close();
+  } catch {}
+
+  // ==== M7: dedup realtime pada tabel numeric/bigint ====
+  // Regresi bug live 2026-12-02 (deployment cb20de37): insert/update
+  // pada tabel yang punya kolom numeric/bigint diterima subscriber 2x
+  // (live + history), karena jalur REST membawa numeric/bigint sebagai
+  // STRING ("1.11", "42") sedangkan jalur trigger (to_jsonb) sebagai
+  // NUMBER JSON (1.11, 42) — dedupKey kedua jalur berbeda. Perbaikan:
+  // canonical() menormalisasi string angka ke Number HANYA untuk
+  // dedupKey; payload ke klien tidak disentuh.
+  console.log("\n== M7. Dedup numeric/bigint (regresi bug live 2026-12-02) ==");
+  const amounts = await api(BASE_A, `/api/v1/${REF}/tables`, {
+    method: "POST",
+    token: consoleToken,
+    body: {
+      name: "amounts",
+      columns: [
+        { name: "label", type: "text", nullable: true },
+        { name: "amount", type: "numeric", nullable: true },
+        { name: "big", type: "bigint", nullable: true },
+      ],
+    },
+  });
+  check("M7 tabel amounts (numeric/bigint) dibuat", amounts.status === 201, `HTTP ${amounts.status}`);
+  // PENTING: subscriber dan tulis HARUS di instance yang sama (A).
+  // Bug live terjadi karena SATU instance menerima salinan yang sama
+  // dari dua jalur (REST write-path + trigger LISTEN) dengan dedupKey
+  // berbeda — bila subscriber di B sedangkan tulis di A, B hanya
+  // melihat salinan trigger dan duplikasi live-nya tertutup (history
+  // tetap ganda: A mencatat 2 baris per write).
+  const wsE = await connectWs(WS_A);
+  const msgsE = collect(wsE);
+  wsE.send(JSON.stringify({ type: "subscribe", project: REF, table: "amounts", token: APIKEY }));
+  check("M7 subscribe ack amounts", await waitFor(() => msgsE.some((m) => m.type === "subscribed" && m.table === "amounts"), 5000));
+  wsE.send(JSON.stringify({ type: "subscribe", project: REF, table: "notes", token: APIKEY }));
+  check("M7 subscribe ack notes (kontrol)", await waitFor(() => msgsE.some((m) => m.type === "subscribed" && m.table === "notes"), 5000));
+  const insN1 = await api(BASE_A, `/api/v1/${REF}/tables/amounts`, {
+    method: "POST",
+    apiKey: APIKEY,
+    body: { label: "n1", amount: "1.11", big: "42" },
+  });
+  check("M7 insert numeric/bigint 201", insN1.status === 201, `HTTP ${insN1.status}`);
+  const nid1 = insN1.data?.id;
+  check(
+    "M7 subscriber terima INSERT numeric/bigint",
+    await waitFor(() => changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "INSERT").length >= 1, 5000),
+    `diterima ${changesFor(msgsE, "amounts", nid1).length}x`,
+  );
+  // Tunggu sampai di luar jendela dedup (1,5 dtk): salinan kedua dari
+  // jalur trigger — bila ada — sudah pasti tiba. Cek penentu: tepat 1.
+  await sleep(2000);
+  check(
+    "M7 INSERT numeric/bigint tepat 1x (tanpa duplikat lintas jalur)",
+    changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "INSERT").length === 1,
+    `total ${changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "INSERT").length}x`,
+  );
+  // UPDATE juga harus tepat 1x (old_row REST = string, trigger = number).
+  const updN1 = await api(BASE_A, `/api/v1/${REF}/tables/amounts?id=eq.${nid1}`, {
+    method: "PATCH",
+    apiKey: APIKEY,
+    body: { amount: "2.22" },
+  });
+  check("M7 update amount 200", updN1.status === 200, `HTTP ${updN1.status}`);
+  check(
+    "M7 subscriber terima UPDATE numeric",
+    await waitFor(() => changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "UPDATE").length >= 1, 5000),
+    `diterima ${changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "UPDATE").length}x`,
+  );
+  await sleep(2000);
+  check(
+    "M7 UPDATE numeric tepat 1x (tanpa duplikat lintas jalur)",
+    changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "UPDATE").length === 1,
+    `total UPDATE ${changesFor(msgsE, "amounts", nid1).filter((m) => m.event === "UPDATE").length}x`,
+  );
+  // History: tepat 1 baris per write (bukan 2).
+  const histN = Number(psql(`SELECT count(*) FROM forge.realtime_history WHERE project='${REF}' AND kind='change' AND scope='amounts'`));
+  check("M7 history: 1 baris per write numeric/bigint", histN === 2, `baris=${histN}`);
+  // Replay sejak 0: tiap write tepat 1x.
+  wsE.send(JSON.stringify({ type: "replay", project: REF, table: "amounts", since: 0 }));
+  check(
+    "M7 replay since=0: INSERT+UPDATE masing-masing 1x",
+    await waitFor(() => {
+      const reps = msgsE.filter((m) => m.type === "replay" && m.since === 0);
+      const last = reps[reps.length - 1];
+      if (!last) return false;
+      const ins = last.messages.filter((m) => m.event === "INSERT" && m.row?.id === nid1);
+      const upd = last.messages.filter((m) => m.event === "UPDATE" && m.row?.id === nid1);
+      return ins.length === 1 && upd.length === 1;
+    }, 5000),
+  );
+  // Payload tidak berubah representasi: nilai numerik tetap terbaca.
+  // Tipenya tidak diuji di sini (string dari jalur REST vs number dari
+  // trigger — jalur pemenang adalah race); yang diuji nilainya.
+  const liveIns = changesFor(msgsE, "amounts", nid1).find((m) => m.event === "INSERT");
+  check(
+    "M7 payload INSERT masih membawa amount=1.11, big=42",
+    liveIns && String(liveIns.row?.amount) === "1.11" && String(liveIns.row?.big) === "42",
+    JSON.stringify(liveIns?.row),
+  );
+  // Kontrol tabel text-only: insert notes tepat 1x (seperti M2).
+  const insT = await api(BASE_A, `/api/v1/${REF}/tables/notes`, {
+    method: "POST",
+    apiKey: APIKEY,
+    body: { title: "Kontrol text M7", done: false },
+  });
+  check("M7 kontrol insert text 201", insT.status === 201, `HTTP ${insT.status}`);
+  await sleep(2000);
+  check(
+    "M7 kontrol text-only tetap tepat 1x",
+    changesFor(msgsE, "notes", insT.data?.id).filter((m) => m.event === "INSERT").length === 1,
+    `total ${changesFor(msgsE, "notes", insT.data?.id).filter((m) => m.event === "INSERT").length}x`,
+  );
+  try {
+    wsE.close();
   } catch {}
 
   // ==== R: regresi realtime Fase 2 melawan instance B ====

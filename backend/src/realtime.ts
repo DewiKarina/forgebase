@@ -182,10 +182,17 @@ export interface ChangeEvent {
 /**
  * Canonical form of a value for the dedup hash: Dates and ISO
  * timestamp strings both become the same ISO string, object keys are
- * sorted, so the REST write path (pg Date objects) and the LISTEN path
- * (JSON strings from the trigger) hash to the same key for the same
+ * sorted, and numeric strings become the same JSON number as the
+ * trigger's numbers, so the REST write path (pg values) and the LISTEN
+ * path (JSON from the trigger) hash to the same key for the same
  * logical row. Without this, `created_at` alone would defeat dedup
- * (`Date` -> "....000Z" vs trigger -> "...+00:00").
+ * (`Date` -> "....000Z" vs trigger -> "...+00:00") — and, since Fase 3
+ * item 18, numeric/bigint columns would too: node-postgres returns
+ * them as strings ("1.11", "42") while to_jsonb(NEW) emits JSON
+ * numbers (1.11, 42), so the same change was delivered twice, live
+ * and in history, with two different seqs (bug live 2026-12-02).
+ * This normalisation applies ONLY to the dedup key: the payload sent
+ * to clients keeps its original representation.
  */
 function canonical(value: unknown): unknown {
   if (value instanceof Date) return value.toISOString();
@@ -193,6 +200,16 @@ function canonical(value: unknown): unknown {
     const d = new Date(value);
     if (!Number.isNaN(d.getTime()) && /\d{4}-\d{2}-\d{2}T\d{2}:/.test(value)) {
       return d.toISOString();
+    }
+    // Numeric string ("1.11", "42", "42.00") and the JSON number
+    // 1.11 / 42 must hash identically. Empty strings are NOT numbers
+    // ("" parses as 0) and non-finite values (NaN, Infinity) are left
+    // as-is. Two genuinely different values can only collide here if
+    // they are the same double — e.g. bigints beyond 2^53, where the
+    // JSON side has already lost the same precision on parse.
+    if (value.trim() !== "") {
+      const n = Number(value);
+      if (Number.isFinite(n)) return n;
     }
     return value;
   }
