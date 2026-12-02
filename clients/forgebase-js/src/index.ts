@@ -352,6 +352,11 @@ export interface RealtimeChannelOptions {
   reconnectMaxDelayMs?: number;
   /** Ping interval in ms (default 30000); 0 disables the keepalive. */
   pingIntervalMs?: number;
+  /** Fetch missed messages on reconnect (default true). The server
+   * replays everything after the highest `seq` seen per scope; the
+   * channel drops any message whose `seq` it already saw, so a replay
+   * overlapping a live delivery never double-delivers. */
+  replay?: boolean;
 }
 
 interface QueuedSend {
@@ -391,6 +396,9 @@ function randomClientId(): string {
  * presence always use the same socket, so one `subscribe()` covers all
  * three. Messages sent while the socket is down are queued and flushed
  * after reconnect (including the re-`track` of the last presence state).
+ * Messages missed while down are fetched back with a `replay` request
+ * (everything after the highest `seq` seen); duplicates — a replay
+ * overlapping a live delivery — are dropped by that same `seq`.
  */
 export class RealtimeChannel {
   private ws: WebSocket | null = null;
@@ -417,6 +425,13 @@ export class RealtimeChannel {
   private presenceSnapshot: Record<string, Record<string, unknown>> = {};
   private lastError: { message: string; status?: number } | null = null;
   private lastPongAt: number | null = null;
+  /** Highest `seq` seen per scope ("change:<table>" / "broadcast:<channel>").
+   * Survives reconnects: on re-subscribe the channel replays everything
+   * after this point, and any message at or below it is dropped as a
+   * duplicate — including a replay that overlaps a live delivery. */
+  private lastSeqByScope = new Map<string, number>();
+  /** Scopes already replay-requested on the current connection. */
+  private replayRequested = new Set<string>();
   private opts: Required<RealtimeChannelOptions>;
 
   constructor(
@@ -431,6 +446,7 @@ export class RealtimeChannel {
       reconnectBaseDelayMs: opts.reconnectBaseDelayMs ?? 1000,
       reconnectMaxDelayMs: opts.reconnectMaxDelayMs ?? 30000,
       pingIntervalMs: opts.pingIntervalMs ?? 30000,
+      replay: opts.replay ?? true,
     };
   }
 
@@ -602,6 +618,9 @@ export class RealtimeChannel {
     this.joined = false;
     this.tableSubscribed = false;
     this.statusEmitted = false;
+    // A new connection may replay once per scope (lastSeq survives —
+    // it is the whole point of the replay).
+    this.replayRequested = new Set<string>();
 
     ws.onopen = () => {
       this.reconnectAttempts = 0;
@@ -673,8 +692,19 @@ export class RealtimeChannel {
 
   private dispatch(msg: Record<string, unknown>): void {
     const type = String(msg.type ?? "");
+    if (type === "replay") {
+      // Replay answer: each message is a normal change/broadcast with
+      // a seq, dispatched through the same path (so the seq dedup
+      // below drops anything already seen live).
+      const messages = Array.isArray(msg.messages) ? msg.messages : [];
+      for (const m of messages) {
+        if (m && typeof m === "object") this.dispatch(m as Record<string, unknown>);
+      }
+      return;
+    }
     if (type === "subscribed") {
       this.tableSubscribed = true;
+      this.requestReplay("change");
       this.maybeEmitSubscribed();
       return;
     }
@@ -682,6 +712,7 @@ export class RealtimeChannel {
       this.joined = true;
       if (typeof msg.client_id === "string" && msg.client_id) this.myClientId = msg.client_id;
       this.flushQueue();
+      this.requestReplay("broadcast");
       this.maybeEmitSubscribed();
       return;
     }
@@ -704,6 +735,7 @@ export class RealtimeChannel {
       if (table !== this.name && `db:${table}` !== this.name) return;
       const event = String(msg.event ?? "") as Exclude<RealtimeEvent, "*">;
       if (event !== "INSERT" && event !== "UPDATE" && event !== "DELETE") return;
+      if (!this.noteSeq(`change:${table}`, msg.seq)) return;
       const payload: ChangePayload = {
         event,
         table,
@@ -719,6 +751,7 @@ export class RealtimeChannel {
     if (type === "broadcast") {
       const channel = String(msg.channel ?? "");
       const event = String(msg.event ?? "message");
+      if (!this.noteSeq(`broadcast:${channel}`, msg.seq)) return;
       // Database broadcast: a table change relayed on `db:<table>`.
       // Surface it to change handlers too (with old_row intact).
       if (channel.startsWith("db:")) {
@@ -779,6 +812,47 @@ export class RealtimeChannel {
       return;
     }
     // Unknown message types are ignored (e.g. future server extensions).
+  }
+
+  /**
+   * Record a message's `seq` for its scope. Returns false when the
+   * message is a duplicate (seq at or below the highest seen) — the
+   * caller must drop it. Messages without a seq (old servers, or a
+   * history failure server-side) are always delivered.
+   */
+  private noteSeq(scope: string, seq: unknown): boolean {
+    if (typeof seq !== "number" || !Number.isInteger(seq)) return true;
+    const last = this.lastSeqByScope.get(scope) ?? 0;
+    if (seq <= last) return false;
+    this.lastSeqByScope.set(scope, seq);
+    return true;
+  }
+
+  /**
+   * After a (re-)subscribe, ask the server for everything missed
+   * since the highest `seq` seen on that scope. Once per connection
+   * per scope; a first subscribe (nothing seen yet) asks for nothing.
+   */
+  private requestReplay(kind: "change" | "broadcast"): void {
+    if (!this.opts.replay || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const scopeKey = kind === "change" ? `change:${this.name}` : `broadcast:${this.name}`;
+    if (this.replayRequested.has(scopeKey)) return;
+    const since = this.lastSeqByScope.get(scopeKey);
+    if (!since || since <= 0) return;
+    this.replayRequested.add(scopeKey);
+    try {
+      this.ws.send(
+        JSON.stringify({
+          type: "replay",
+          project: this.state.ref,
+          ...(kind === "change" ? { table: this.name } : { channel: this.name }),
+          since,
+        }),
+      );
+    } catch {
+      /* socket is going away; the next reconnect retries */
+      this.replayRequested.delete(scopeKey);
+    }
   }
 
   private maybeEmitSubscribed(): void {

@@ -15,6 +15,7 @@ import { config, googleOAuthConfigured, publicBaseUrl } from "../env";
 import { badRequest, ApiError } from "../util";
 import { getProjectSettings, assertSignupAllowed, type ProjectSettings } from "./projectSettings";
 import { triggerAuthHooks } from "./authExtras";
+import { createOAuthState, consumeOAuthState } from "../oauthState";
 
 const AUTH_LIMIT = config.rateLimitAuth > 0 ? config.rateLimitAuth : 1000000;
 
@@ -146,35 +147,20 @@ async function getProjectGoogleConfig(ref: string): Promise<ProjectGoogleConfig>
 }
 
 /**
- * CSRF protection for the per-project flow: the `state` parameter is a
- * short-lived JWT signed with the project's own JWT secret, so no
- * server-side state store is needed. The console flow has no state
- * (unchanged behaviour); the per-project flow requires it.
+ * OAuth `state` + PKCE (Fase 3 item 19) — shared by the console flow
+ * below and the per-project flow: a single-use server-side row
+ * (forge.oauth_states, see oauthState.ts) bound to one flow, with the
+ * PKCE verifier stored with it. The old per-project signed-JWT state
+ * was replayable inside its TTL, so it is no longer used; the console
+ * flow previously had no state at all.
  */
-function signOAuthState(project: ProjectIdentity, ref: string): string {
-  return jwt.sign(
-    { type: "google_oauth_state", project: ref, nonce: crypto.randomBytes(16).toString("hex") },
-    project.jwtSecret,
-    { expiresIn: "10m" },
-  );
-}
-
-function verifyOAuthState(project: ProjectIdentity, ref: string, state: unknown): void {
-  if (typeof state !== "string" || !state) throw badRequest("missing state parameter");
-  let payload: jwt.JwtPayload;
-  try {
-    payload = jwt.verify(state, project.jwtSecret) as jwt.JwtPayload;
-  } catch {
-    throw new ApiError(401, "invalid state parameter");
-  }
-  if (payload.type !== "google_oauth_state" || payload.project !== ref) {
-    throw new ApiError(401, "invalid state parameter");
-  }
-}
-
 export function registerGoogleAuthRoutes(app: FastifyInstance): void {
   const urlHandler = async () => {
     if (!googleOAuthConfigured) throw notConfigured();
+    // Fase 3 item 19: single-use `state` + PKCE (S256). The state is
+    // consumed at the callback; the verifier never leaves the server
+    // except in the token exchange.
+    const { state, codeChallenge } = await createOAuthState("google", "console");
     const params = new URLSearchParams({
       client_id: config.googleClientId,
       redirect_uri: config.googleRedirectUri,
@@ -182,6 +168,9 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
       scope: "openid email profile",
       access_type: "online",
       prompt: "select_account",
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
     });
     return { url: `${GOOGLE_AUTH_URL}?${params.toString()}` };
   };
@@ -195,6 +184,10 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
     if (!googleOAuthConfigured) throw notConfigured();
     const q = req.query as Record<string, string | undefined>;
     if (typeof q.error === "string") throw badRequest(`Google sign-in failed: ${q.error}`);
+    // Fase 3 item 19: the callback must present the single-use state
+    // issued by /auth/google/url, or it is rejected before any code
+    // exchange. The stored PKCE verifier is sent with the exchange.
+    const { codeVerifier } = await consumeOAuthState(q.state, "google", "console");
     if (!q.code) throw badRequest("missing code from Google");
 
     const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
@@ -206,6 +199,7 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
         client_secret: config.googleClientSecret,
         redirect_uri: config.googleRedirectUri,
         grant_type: "authorization_code",
+        code_verifier: codeVerifier,
       }),
     });
     if (!tokenRes.ok) {
@@ -271,13 +265,15 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
   // -- Per-project end-user Google sign-in ---------------------------------
   const projectUrlOpts = { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } };
   // GET /auth/:ref/google/url — the Google authorization URL for this
-  // project's own OAuth client, with a signed `state` (CSRF protection).
-  // 404 for an unknown project, 501 when Google sign-in is not
-  // configured for it. `redirect_uri` is the exact callback URI to
-  // register in Google Cloud Console.
+  // project's own OAuth client, with a single-use `state` + PKCE
+  // (Fase 3 item 19, shared with the console flow). 404 for an unknown
+  // project, 501 when Google sign-in is not configured for it.
+  // `redirect_uri` is the exact callback URI to register in Google
+  // Cloud Console.
   app.get("/auth/:ref/google/url", projectUrlOpts, async (req) => {
     const { ref } = req.params as { ref: string };
     const { project, settings, redirectUri } = await getProjectGoogleConfig(ref);
+    const { state, codeChallenge } = await createOAuthState("google", `project:${ref}`);
     const params = new URLSearchParams({
       client_id: settings.google_client_id as string,
       redirect_uri: redirectUri,
@@ -285,7 +281,9 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
       scope: "openid email profile",
       access_type: "online",
       prompt: "select_account",
-      state: signOAuthState(project, ref),
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
     });
     return { url: `${GOOGLE_AUTH_URL}?${params.toString()}`, redirect_uri: redirectUri };
   });
@@ -304,8 +302,9 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
     const { ref } = req.params as { ref: string };
     const { project, settings, redirectUri } = await getProjectGoogleConfig(ref);
     const q = req.query as Record<string, string | undefined>;
-    verifyOAuthState(project, ref, q.state);
     if (typeof q.error === "string") throw badRequest(`Google sign-in failed: ${q.error}`);
+    // Fase 3 item 19: single-use state + PKCE, same as the console flow.
+    const { codeVerifier } = await consumeOAuthState(q.state, "google", `project:${ref}`);
     if (!q.code) throw badRequest("missing code from Google");
 
     const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
@@ -317,6 +316,7 @@ export function registerGoogleAuthRoutes(app: FastifyInstance): void {
         client_secret: settings.google_client_secret as string,
         redirect_uri: redirectUri,
         grant_type: "authorization_code",
+        code_verifier: codeVerifier,
       }),
     });
     if (!tokenRes.ok) throw new ApiError(401, "Google code exchange failed");

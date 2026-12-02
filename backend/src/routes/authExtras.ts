@@ -167,6 +167,53 @@ export async function verifyCaptcha(body: Record<string, unknown>): Promise<void
 
 export type TemplateKind = "confirm" | "reset" | "magic";
 
+/* ------------------------------------------------------------------ */
+/* SMTP wajib di produksi (Fase 3 item 19)                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * "Production" = NODE_ENV=production — the same definition env.ts
+ * already uses for the persistent-storage guard
+ * (assertStorageReady). Local/dev/test runs never have NODE_ENV set
+ * to production, so the outbox dev mode below keeps working there.
+ */
+export const isProduction: boolean = process.env.NODE_ENV === "production";
+
+/**
+ * How an auth email was delivered. "outbox-dev" is only ever returned
+ * in non-production: the link was queued in forge.outbox (readable by
+ * the project owner in the console) instead of emailed — the response
+ * says so explicitly, so no client mistakes it for a real send.
+ */
+export type EmailDelivery = "smtp" | "outbox-dev";
+
+/** Delivery mode for this server: SMTP when configured, else dev outbox. */
+export function emailDelivery(): EmailDelivery {
+  return smtpConfigured ? "smtp" : "outbox-dev";
+}
+
+/**
+ * Fail closed for access-granting email (reset + magic) in
+ * production without SMTP: a reset/magic link sitting in
+ * forge.outbox is readable by the project owner, so in production
+ * the request must fail with a clear 503 instead of leaking the
+ * link there. Call BEFORE creating the token, so no dangling token
+ * is left behind. The "confirm" kind is NOT gated here: it only
+ * marks an inbox verified, and signup sends it best-effort (see
+ * projectAuth.ts) — gating it would turn a missing mail server into
+ * failed signups; it stays on the old SMTP-or-outbox path.
+ */
+export function assertSmtpForSensitiveEmail(kind: "reset" | "magic"): void {
+  if (isProduction && !smtpConfigured) {
+    throw new ApiError(
+      503,
+      "email is not configured on this server — password reset and magic links " +
+        "are unavailable in production without SMTP. Set SMTP_HOST (and " +
+        "SMTP_PORT/SMTP_USER/SMTP_PASS) to enable them.",
+    );
+  }
+}
+
 export const DEFAULT_TEMPLATES: Record<TemplateKind, { subject: string; body: string }> = {
   confirm: {
     subject: "Confirm your ForgeBase email",
@@ -208,15 +255,21 @@ function getTransporter(): nodemailer.Transporter {
  * rendered with {{link}} and {{email}}. When SMTP is configured the
  * mail is sent via nodemailer; otherwise it is queued into
  * forge.outbox (dev mode) so recovery / magic links still work without
- * a mail server. A failed SMTP send also falls back to the outbox
- * instead of failing the auth request.
+ * a mail server.
+ *
+ * Fase 3 item 19 — production is fail-closed for the access-granting
+ * kinds ("reset", "magic"): without SMTP the call throws 503 instead
+ * of writing the link to the outbox, and a failed SMTP send also
+ * throws instead of falling back to the outbox. The "confirm" kind
+ * keeps the old fallback (see assertSmtpForSensitiveEmail).
+ * Returns how the mail was delivered ("smtp" or "outbox-dev").
  */
 async function sendAuthEmail(
   projectRef: string,
   kind: TemplateKind,
   toEmail: string,
   link: string,
-): Promise<void> {
+): Promise<EmailDelivery> {
   const { rows } = await pool.query(
     "SELECT subject, body FROM forge.email_templates WHERE project_ref = $1 AND kind = $2",
     [projectRef, kind],
@@ -224,6 +277,7 @@ async function sendAuthEmail(
   const tpl = rows[0] || DEFAULT_TEMPLATES[kind];
   const subject = renderTemplate(tpl.subject, { email: toEmail, link });
   const body = renderTemplate(tpl.body, { email: toEmail, link });
+  const sensitive = kind === "reset" || kind === "magic";
   if (smtpConfigured) {
     try {
       await getTransporter().sendMail({
@@ -232,16 +286,37 @@ async function sendAuthEmail(
         subject,
         text: body,
       });
-      return;
+      return "smtp";
     } catch (err) {
       // eslint-disable-next-line no-console
-      console.error("[mailer] SMTP send failed, queueing to outbox:", (err as Error).message);
+      console.error("[mailer] SMTP send failed:", (err as Error).message);
+      if (isProduction && sensitive) {
+        // Production must never silently downgrade to the outbox:
+        // the caller sees a 503 and no link is written anywhere.
+        throw new ApiError(
+          503,
+          "failed to send email via SMTP — password reset and magic links " +
+            "are unavailable until the mail server is fixed.",
+        );
+      }
+      // Dev/test only: a failed SMTP send falls back to the outbox
+      // instead of failing the auth request.
     }
+  } else if (isProduction && sensitive) {
+    // Safety net for callers that forgot the assertSmtpForSensitiveEmail
+    // gate: never write an access-granting link to the outbox in prod.
+    throw new ApiError(
+      503,
+      "email is not configured on this server — password reset and magic links " +
+        "are unavailable in production without SMTP. Set SMTP_HOST (and " +
+        "SMTP_PORT/SMTP_USER/SMTP_PASS) to enable them.",
+    );
   }
   await pool.query(
     "INSERT INTO forge.outbox (project_ref, to_email, subject, body, kind) VALUES ($1,$2,$3,$4,$5)",
     [projectRef, toEmail, subject, body, kind],
   );
+  return "outbox-dev";
 }
 
 /* ------------------------------------------------------------------ */
@@ -374,13 +449,19 @@ async function findTokenRow(
 export function registerAuthExtrasRoutes(app: FastifyInstance): void {
   // ---- 2.2 Password recovery --------------------------------------
   // POST /auth/:ref/recover {email} — always 200, even when the email
-  // does not exist (no user enumeration).
+  // does not exist (no user enumeration). Fase 3 item 19: in production
+  // without SMTP this FAILS 503 (no token is created, no link is
+  // written to the outbox) — see assertSmtpForSensitiveEmail. The
+  // `delivery` field says how the mail went out ("smtp", or
+  // "outbox-dev" in non-production only); it depends on server config,
+  // not on whether the email exists, so it leaks nothing.
   app.post(
     "/auth/:ref/recover",
     { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } },
     async (req) => {
       const { ref } = req.params as { ref: string };
       await getProjectByRef(ref);
+      assertSmtpForSensitiveEmail("reset");
       const body = (req.body || {}) as Record<string, unknown>;
       if (isEmail(body.email)) {
         const { rows } = await pool.query(
@@ -393,7 +474,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
           await sendAuthEmail(ref, "reset", rows[0].email, link);
         }
       }
-      return { ok: true };
+      return { ok: true, delivery: emailDelivery() };
     },
   );
 
@@ -435,12 +516,16 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
 
   // ---- 2.3 Magic links ---------------------------------------------
   // POST /auth/:ref/magic-link {email} — always 200 (no enumeration).
+  // Same production rule as password recovery (Fase 3 item 19): a
+  // magic link grants a session, so without SMTP in production this
+  // fails 503 and writes nothing to the outbox.
   app.post(
     "/auth/:ref/magic-link",
     { config: { rateLimit: { max: AUTH_LIMIT, timeWindow: "1 minute" } } },
     async (req) => {
       const { ref } = req.params as { ref: string };
       await getProjectByRef(ref);
+      assertSmtpForSensitiveEmail("magic");
       const body = (req.body || {}) as Record<string, unknown>;
       if (isEmail(body.email)) {
         const { rows } = await pool.query(
@@ -453,7 +538,7 @@ export function registerAuthExtrasRoutes(app: FastifyInstance): void {
           await sendAuthEmail(ref, "magic", rows[0].email, link);
         }
       }
-      return { ok: true };
+      return { ok: true, delivery: emailDelivery() };
     },
   );
 

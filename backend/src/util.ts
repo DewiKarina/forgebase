@@ -94,6 +94,11 @@ export const COLUMN_TYPES = [
   "jsonb",
   "uuid",
   "vector",
+  // Fase 3 item 18: numeric (desimal presisi), date (tanggal saja),
+  // bigint (integer 64-bit, di atas Number aman JS — lihat validateValue).
+  "numeric",
+  "date",
+  "bigint",
 ] as const;
 export type ColumnType = (typeof COLUMN_TYPES)[number];
 
@@ -111,6 +116,11 @@ export interface ColumnDef {
   references?: ForeignKeyRef;
   /** Vector dimensions (only for type "vector"; 1..2000, default 3). */
   dimensions?: number;
+  /** Numeric precision/scale (only for type "numeric"; both optional).
+   * precision 1..1000, scale 0..precision. Tanpa keduanya -> numeric
+   * tanpa batas (arbitrary precision). */
+  precision?: number;
+  scale?: number;
 }
 
 const FK_ON_DELETE = ["cascade", "set null", "restrict"] as const;
@@ -141,6 +151,31 @@ export function validateColumns(input: unknown): ColumnDef[] {
     } else if ((c as Record<string, unknown>).dimensions !== undefined) {
       throw badRequest(`column ${name}: dimensions is only valid for vector columns`);
     }
+    // Numeric columns may carry precision/scale (numeric(p,s) di
+    // Postgres). Keduanya opsional; tanpa keduanya -> numeric bebas.
+    let precision: number | undefined;
+    let scale: number | undefined;
+    if (type === "numeric") {
+      const p = (c as Record<string, unknown>).precision;
+      const s = (c as Record<string, unknown>).scale;
+      if (p !== undefined && p !== null) {
+        if (typeof p !== "number" || !Number.isInteger(p) || p < 1 || p > 1000)
+          throw badRequest(`column ${name}: precision must be an integer between 1 and 1000`);
+        precision = p;
+      }
+      if (s !== undefined && s !== null) {
+        if (typeof s !== "number" || !Number.isInteger(s) || s < 0 || s > (precision ?? 1000))
+          throw badRequest(`column ${name}: scale must be an integer between 0 and precision`);
+        scale = s;
+      }
+      if (s !== undefined && s !== null && precision === undefined)
+        throw badRequest(`column ${name}: scale requires precision`);
+    } else if (
+      (c as Record<string, unknown>).precision !== undefined ||
+      (c as Record<string, unknown>).scale !== undefined
+    ) {
+      throw badRequest(`column ${name}: precision/scale is only valid for numeric columns`);
+    }
     let references: ForeignKeyRef | undefined;
     if (c.references !== undefined && c.references !== null) {
       const r = c.references as Record<string, unknown>;
@@ -164,6 +199,8 @@ export function validateColumns(input: unknown): ColumnDef[] {
       primary: c.primary === true,
       references,
       ...(dimensions !== undefined ? { dimensions } : {}),
+      ...(precision !== undefined ? { precision } : {}),
+      ...(scale !== undefined ? { scale } : {}),
     });
   }
   return cols;
@@ -187,6 +224,63 @@ export function validateValue(col: ColumnDef, value: unknown): unknown {
       if (typeof value !== "number")
         throw badRequest(`column ${col.name} must be a number`);
       return value;
+    case "numeric": {
+      // Desimal presisi. Terima angka JS (finite) atau string numerik
+      // ("12.34", "-0.5", "1e3"). String dipertahankan apa adanya supaya
+      // presisi di luar jangkauan float JS tidak hilang; angka JS
+      // dikirim apa adanya ke Postgres (yang membulatkan ke skala
+      // kolom bila precision/scale diset). Nilai non-finite ditolak.
+      if (typeof value === "number") {
+        if (!Number.isFinite(value))
+          throw badRequest(`column ${col.name} must be a finite number`);
+        return value;
+      }
+      if (
+        typeof value === "string" &&
+        /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value.trim())
+      )
+        return value.trim();
+      throw badRequest(`column ${col.name} must be a number or numeric string`);
+    }
+    case "date": {
+      // Tanggal saja (tanpa jam): terima "YYYY-MM-DD" atau string ISO
+      // datetime ("2026-12-02T10:00:00Z" -> diambil tanggalnya).
+      // Disimpan sebagai YYYY-MM-DD; Postgres melempar tanggal kalender
+      // yang tidak valid (mis. 2026-02-30) lewat validasi komponen di
+      // bawah (400), bukan lewat error DB.
+      if (typeof value !== "string")
+        throw badRequest(`column ${col.name} must be a date like "2026-12-02"`);
+      const m = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/);
+      if (!m) throw badRequest(`column ${col.name} must be a date like "2026-12-02"`);
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      const dt = new Date(Date.UTC(y, mo - 1, d));
+      if (
+        dt.getUTCFullYear() !== y ||
+        dt.getUTCMonth() !== mo - 1 ||
+        dt.getUTCDate() !== d
+      )
+        throw badRequest(`column ${col.name} must be a valid calendar date`);
+      return `${m[1]}-${m[2]}-${m[3]}`;
+    }
+    case "bigint": {
+      // Integer 64-bit. Nilai di atas Number.MAX_SAFE_INTEGER TIDAK
+      // boleh dikirim sebagai angka JSON (presisi hilang) — kirim
+      // sebagai string digit ("9007199254740993"). Angka JS hanya
+      // diterima bila safe integer. Disimpan & dikembalikan sebagai
+      // string (node-postgres memang mem-parse int8 sebagai string).
+      if (typeof value === "string") {
+        if (!/^-?\d+$/.test(value.trim()))
+          throw badRequest(`column ${col.name} must be an integer (digits only)`);
+        return value.trim();
+      }
+      if (typeof value === "number" && Number.isSafeInteger(value))
+        return String(value);
+      throw badRequest(
+        `column ${col.name} must be an integer; values above ${Number.MAX_SAFE_INTEGER} must be sent as a string`,
+      );
+    }
     case "boolean":
       if (typeof value !== "boolean")
         throw badRequest(`column ${col.name} must be a boolean`);
@@ -486,6 +580,26 @@ export function validateFilterValue(col: ColumnDef, op: string, value: string): 
     case "timestamp":
       if (Number.isNaN(new Date(value).getTime()))
         throw badRequest(`invalid filter value for ${col.name}: ${value} is not a timestamp`);
+      break;
+    case "numeric":
+      if (!/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value.trim()))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a number`);
+      break;
+    case "date": {
+      const m = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/);
+      if (!m) throw badRequest(`invalid filter value for ${col.name}: ${value} is not a date`);
+      const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+      if (
+        dt.getUTCFullYear() !== Number(m[1]) ||
+        dt.getUTCMonth() !== Number(m[2]) - 1 ||
+        dt.getUTCDate() !== Number(m[3])
+      )
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not a valid date`);
+      break;
+    }
+    case "bigint":
+      if (!/^-?\d+$/.test(value))
+        throw badRequest(`invalid filter value for ${col.name}: ${value} is not an integer`);
       break;
     case "jsonb":
       if (op !== "like") {

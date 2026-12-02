@@ -3,6 +3,18 @@ import * as jwt from "jsonwebtoken";
 import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "http";
 import { startListener, pool } from "./db";
+import {
+  INSTANCE_ID,
+  REPLAY_LIMIT,
+  fetchHistory,
+  fetchHistoryById,
+  pruneHistory,
+  publishBus,
+  recordBroadcastHistory,
+  recordChangeHistory,
+  startBusListener,
+  type BusMessage,
+} from "./realtimeBus";
 import { config } from "./env";
 import { getProjectByRef, getProjectByApiKey, getConsoleProjectAccess, type ProjectRole } from "./auth";
 import { checkPolicy } from "./routes/policies";
@@ -71,6 +83,34 @@ import {
  * a broadcast message to channel "db:<table>" in the same project:
  *   {"type":"broadcast","channel":"db:<table>","event":"INSERT","payload":{"table","row","old_row"}}
  *
+ * Multi-instance (Fase 3 item 17): Postgres Changes already fan out —
+ * every instance LISTENs `forge_changes`, so a table change reaches
+ * the subscribers of every instance. Broadcast room messages and
+ * presence did NOT: they lived in this process's `members` array.
+ * They now travel over the realtime bus (see realtimeBus.ts): the
+ * instance that receives a broadcast records it in history, delivers
+ * locally, then pg_notify's `forge_realtime_bus`; every other
+ * instance delivers it to its own local members. Presence
+ * track/join/leave events travel the same way, and each instance
+ * merges remote presence into the sync it sends its own members
+ * (stale remote presence — an instance that died without saying
+ * goodbye — expires when its heartbeat stops, ~60 s).
+ *
+ * History + replay: every delivered change and broadcast is recorded
+ * in forge.realtime_history (migration 023) and carries a global
+ * sequence number, `seq`, on the wire. A client that reconnects
+ * remembers the highest `seq` it saw per scope and asks for the rest:
+ *   -> {"type":"replay","project","table"|"channel","since":<seq>}
+ *   <- {"type":"replay","project","table"|"channel","since":<seq>,
+ *       "messages":[{...original change/broadcast with seq...}]}
+ * `since` is exclusive, messages are oldest-first, at most 100 per
+ * answer. Replay requires the socket to already hold that
+ * subscription (table) or membership (channel), and table replays
+ * honour the socket's subscribe filters — a replay never leaks rows
+ * the live subscription would have filtered out. Live messages that
+ * arrive twice (e.g. a replay overlapping a live delivery) carry the
+ * same `seq`, so the SDK drops the second copy.
+ *
  * Limits (documented, enforced): 1 MiB max message, 60 broadcast
  * messages per socket per minute, channel names [A-Za-z0-9_:.-]{1,64}.
  * Table subscriptions stay open by default (no policy = open), exactly
@@ -105,6 +145,24 @@ interface ChannelMember {
 const subs: Sub[] = [];
 const members: ChannelMember[] = [];
 let listenStarted = false;
+
+/**
+ * Presence published by OTHER instances via the bus, keyed
+ * "<project>\0<channel>\0<clientId>". Merged into presenceState()
+ * below, so a sync shows everyone in the room, not just the members
+ * of this process. Entries are dropped when their instance's
+ * heartbeat stops (see pruneStaleRemotePresence in attachRealtime).
+ */
+const remotePresence = new Map<
+  string,
+  { state: Record<string, unknown>; instanceId: string }
+>();
+/** Last bus message (any kind) seen from each remote instance. */
+const busInstanceSeen = new Map<string, number>();
+
+function remotePresenceKey(project: string, channel: string, clientId: string): string {
+  return `${project}\0${channel}\0${clientId}`;
+}
 
 // Per-socket broadcast rate limit: 60 messages / 60 s window.
 const broadcastBudget = new Map<WebSocket, { count: number; windowStart: number }>();
@@ -439,7 +497,17 @@ function truncateDeleteForNotify(change: ChangeEvent): ChangeEvent {
  * The same change arrives twice in the normal flow (REST write-path
  * emit + Postgres trigger via LISTEN); the second copy inside the
  * dedup window is dropped, so each client sees it exactly once.
- * Subscriptions with filters only receive matching rows. */
+ * Subscriptions with filters only receive matching rows.
+ *
+ * Fase 3 item 17: delivery is recorded in history first, so the wire
+ * message carries a global `seq` clients can replay from. Deliveries
+ * are serialised through `changeChain` so the seq order matches the
+ * broadcast order on this instance. The call stays synchronous (void)
+ * for its callers in tables.ts/batch.ts — the work runs as a chained
+ * promise — and a history failure never blocks the live delivery:
+ * the change still goes out, just without a `seq`. */
+let changeChain: Promise<unknown> = Promise.resolve();
+
 export function broadcast(change: ChangeEvent): void {
   if (change.event === "DELETE") change = truncateDeleteForNotify(change);
   const key = dedupKey(change);
@@ -452,6 +520,40 @@ export function broadcast(change: ChangeEvent): void {
       if (now - t >= DEDUP_WINDOW_MS) recentBroadcasts.delete(k);
     }
   }
+  const task = changeChain.then(() =>
+    deliverChange(change, key).catch((err) => {
+      // A send to a dying socket must never break the chain (and
+      // therefore every later delivery on this instance).
+      // eslint-disable-next-line no-console
+      console.error("[realtime] change delivery failed:", (err as Error).message);
+    }),
+  );
+  changeChain = task.then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/** History insert + local delivery for one already-deduped change. */
+async function deliverChange(change: ChangeEvent, dedupKeyValue: string): Promise<void> {
+  let seq: number | undefined;
+  try {
+    seq = await recordChangeHistory(
+      change.project,
+      change.table,
+      change.event,
+      change.row,
+      change.old_row ?? null,
+      change.truncated === true,
+      dedupKeyValue,
+    );
+  } catch (err) {
+    // History must never break live realtime (e.g. migration 023 not
+    // applied yet on an old DB): deliver without a seq; replay for
+    // this message is simply unavailable.
+    // eslint-disable-next-line no-console
+    console.error("[realtime] history record failed, delivering without seq:", (err as Error).message);
+  }
   const msg = JSON.stringify({
     type: "change",
     event: change.event,
@@ -460,6 +562,7 @@ export function broadcast(change: ChangeEvent): void {
     row: change.row,
     old_row: change.old_row ?? null,
     truncated: change.truncated === true,
+    ...(seq !== undefined ? { seq } : {}),
   });
   for (const s of subs) {
     if (s.project === change.project && s.table === change.table && s.ws.readyState === WebSocket.OPEN) {
@@ -468,7 +571,8 @@ export function broadcast(change: ChangeEvent): void {
     }
   }
   // Broadcast-from-database: the same change also goes to channel
-  // "db:<table>" as a broadcast message (4.5).
+  // "db:<table>" as a broadcast message (4.5) — with the same seq,
+  // so a client on that channel replays from the same point.
   const dbChannel = `db:${change.table}`;
   const bc = JSON.stringify({
     type: "broadcast",
@@ -476,6 +580,7 @@ export function broadcast(change: ChangeEvent): void {
     event: change.event,
     payload: { table: change.table, row: change.row, old_row: change.old_row ?? null, truncated: change.truncated === true },
     from: "database",
+    ...(seq !== undefined ? { seq } : {}),
   });
   for (const m of members) {
     if (m.project === change.project && m.channel === dbChannel && m.ws.readyState === WebSocket.OPEN) {
@@ -511,15 +616,139 @@ async function handleListenChange(change: ChangeEvent): Promise<void> {
   broadcast(change);
 }
 
-/** Full presence state of a channel: {clientId: state} for tracked members. */
+/** Full presence state of a channel: {clientId: state} for tracked members.
+ * Local members plus remote members published by other instances via
+ * the bus (Fase 3 item 17) — a sync shows everyone in the room. */
 function presenceState(project: string, channel: string): Record<string, Record<string, unknown>> {
   const state: Record<string, Record<string, unknown>> = {};
+  for (const [key, entry] of remotePresence) {
+    const [p, c, clientId] = key.split("\0");
+    if (p === project && c === channel) state[clientId] = entry.state;
+  }
   for (const m of members) {
     if (m.project === project && m.channel === channel && m.presence) {
       state[m.clientId] = m.presence;
     }
   }
   return state;
+}
+
+/**
+ * Deliver one broadcast room message to this instance's local members
+ * of the channel (excluding `exceptWs`, the sender's socket when the
+ * sender is local). Used both for a message received from a local
+ * client and for one that arrived over the bus from another instance
+ * (then exceptWs is null — the sender is not connected here).
+ */
+function deliverBroadcastLocal(
+  project: string,
+  channel: string,
+  event: string,
+  payload: unknown,
+  from: string,
+  seq: number | undefined,
+  exceptWs: WebSocket | null,
+): void {
+  const out = JSON.stringify({
+    type: "broadcast",
+    channel,
+    event,
+    payload,
+    from,
+    ...(seq !== undefined ? { seq } : {}),
+  });
+  for (const m of members) {
+    if (
+      m.project === project &&
+      m.channel === channel &&
+      m.ws !== exceptWs &&
+      m.ws.readyState === WebSocket.OPEN
+    ) {
+      m.ws.send(out);
+    }
+  }
+}
+
+/** Publish one presence event to the other instances via the bus. */
+function publishPresence(
+  project: string,
+  channel: string,
+  clientId: string,
+  event: "join" | "leave" | "sync",
+  state: Record<string, unknown> | null,
+): void {
+  void publishBus({
+    v: 1,
+    from_instance: INSTANCE_ID,
+    kind: "presence",
+    project,
+    channel,
+    client_id: clientId,
+    event,
+    state,
+  }).catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error("[realtime] presence bus publish failed:", (err as Error).message);
+  });
+}
+
+/** Handle one bus message from another instance. */
+async function handleBusMessage(msg: BusMessage): Promise<void> {
+  busInstanceSeen.set(msg.from_instance, Date.now());
+  if (msg.kind === "heartbeat") return;
+  if (msg.kind === "broadcast") {
+    let payload: unknown = msg.payload;
+    if (msg.payload_truncated) {
+      // Oversize payload: load the full message from history by seq.
+      if (msg.seq === undefined) return;
+      const row = await fetchHistoryById(msg.seq).catch(() => null);
+      const stored = row?.payload as { payload?: unknown } | undefined;
+      if (stored === undefined || stored.payload === undefined) return;
+      payload = stored.payload;
+    }
+    deliverBroadcastLocal(msg.project, msg.channel, msg.event, payload, msg.from, msg.seq, null);
+    return;
+  }
+  // Presence: merge into the remote map, then tell local members.
+  const key = remotePresenceKey(msg.project, msg.channel, msg.client_id);
+  if (msg.event === "leave" || msg.state === null) {
+    remotePresence.delete(key);
+  } else {
+    remotePresence.set(key, { state: msg.state, instanceId: msg.from_instance });
+  }
+  if (msg.event === "sync") {
+    broadcastPresence(msg.project, msg.channel, "sync");
+  } else {
+    broadcastPresence(msg.project, msg.channel, msg.event, msg.client_id, msg.state);
+  }
+}
+
+/**
+ * Drop remote presence whose instance has not been heard from (any bus
+ * message, or its heartbeat) for over 60 s — that instance died
+ * without publishing its leaves. Affected local channels get a fresh
+ * sync so their members stop seeing ghosts.
+ */
+function pruneStaleRemotePresence(): void {
+  const now = Date.now();
+  const dead = new Set<string>();
+  for (const [instanceId, seenAt] of busInstanceSeen) {
+    if (now - seenAt > 60_000) dead.add(instanceId);
+  }
+  if (dead.size === 0) return;
+  const affected = new Set<string>();
+  for (const [key, entry] of remotePresence) {
+    if (dead.has(entry.instanceId)) {
+      remotePresence.delete(key);
+      const [p, c] = key.split("\0");
+      affected.add(`${p}\0${c}`);
+    }
+  }
+  for (const instanceId of dead) busInstanceSeen.delete(instanceId);
+  for (const scope of affected) {
+    const [p, c] = scope.split("\0");
+    broadcastPresence(p, c, "sync");
+  }
 }
 
 function broadcastPresence(
@@ -546,8 +775,10 @@ function removeMember(ws: WebSocket, project: string, channel: string): void {
     const m = members[i];
     if (m.ws === ws && m.project === project && m.channel === channel) {
       members.splice(i, 1);
-      if (m.presence) broadcastPresence(project, channel, "leave", m.clientId, m.presence);
-      else broadcastPresence(project, channel, "sync");
+      if (m.presence) {
+        broadcastPresence(project, channel, "leave", m.clientId, m.presence);
+        publishPresence(project, channel, m.clientId, "leave", null);
+      } else broadcastPresence(project, channel, "sync");
     }
   }
 }
@@ -666,18 +897,32 @@ export function attachRealtime(server: Server): void {
               return;
             }
             const event = typeof data.event === "string" ? data.event.slice(0, 64) : "message";
-            const out = JSON.stringify({
-              type: "broadcast",
+            const payload = data.payload ?? null;
+            // Fase 3 item 17: record first (the seq), deliver to local
+            // members, then fan out to the other instances over the
+            // bus. A history failure never blocks the live delivery.
+            let seq: number | undefined;
+            try {
+              seq = await recordBroadcastHistory(project, channel, event, payload, member.clientId);
+            } catch (err) {
+              // eslint-disable-next-line no-console
+              console.error("[realtime] broadcast history failed, delivering without seq:", (err as Error).message);
+            }
+            deliverBroadcastLocal(project, channel, event, payload, member.clientId, seq, ws);
+            void publishBus({
+              v: 1,
+              from_instance: INSTANCE_ID,
+              kind: "broadcast",
+              ...(seq !== undefined ? { seq } : {}),
+              project,
               channel,
               event,
-              payload: data.payload ?? null,
+              payload,
               from: member.clientId,
+            }).catch((err) => {
+              // eslint-disable-next-line no-console
+              console.error("[realtime] broadcast bus publish failed:", (err as Error).message);
             });
-            for (const m of members) {
-              if (m.project === project && m.channel === channel && m.ws !== ws && m.ws.readyState === WebSocket.OPEN) {
-                m.ws.send(out);
-              }
-            }
             return;
           }
 
@@ -695,9 +940,108 @@ export function attachRealtime(server: Server): void {
               data.state && typeof data.state === "object" && !Array.isArray(data.state)
                 ? (data.state as Record<string, unknown>)
                 : null;
-            const isNew = member.presence === null && state !== null;
+            const wasTracked = member.presence !== null;
+            const isNew = !wasTracked && state !== null;
             member.presence = state;
             broadcastPresence(project, channel, isNew ? "join" : "sync", member.clientId, state);
+            // Fase 3 item 17: presence travels to the other instances
+            // too, so the room sees everyone, not just local members.
+            if (isNew) publishPresence(project, channel, member.clientId, "join", state);
+            else if (state === null && wasTracked)
+              publishPresence(project, channel, member.clientId, "leave", null);
+            else publishPresence(project, channel, member.clientId, "sync", state);
+            return;
+          }
+
+          if (data.type === "replay") {
+            // Fase 3 item 17: "what did I miss since <seq>?" — for a
+            // table the socket must already be subscribed to (with its
+            // filters applied), for a channel it must already be a
+            // member. `since` is exclusive; at most REPLAY_LIMIT
+            // messages, oldest first.
+            const project = String(data.project || "");
+            const since = data.since;
+            if (!project || typeof since !== "number" || !Number.isInteger(since) || since < 0) {
+              send(ws, { type: "error", error: "replay requires project and a non-negative integer since" });
+              return;
+            }
+            const { role } = await verifyProjectToken(project, data.token);
+            void role;
+            if (typeof data.table === "string" && data.table) {
+              const table = data.table;
+              if (!isValidTable(table)) {
+                send(ws, { type: "error", error: "replay requires a valid table name" });
+                return;
+              }
+              const sub = subs.find(
+                (s) => s.ws === ws && s.project === project && s.table === table,
+              );
+              if (!sub) {
+                send(ws, { type: "error", error: "replay requires subscribing to the table first" });
+                return;
+              }
+              const rows = await fetchHistory(project, "change", table, since, REPLAY_LIMIT);
+              const messages = rows
+                .map((r) => {
+                  const p = r.payload as {
+                    event?: string;
+                    row?: Record<string, unknown> | null;
+                    old_row?: Record<string, unknown> | null;
+                    truncated?: boolean;
+                  };
+                  return {
+                    type: "change",
+                    event: p.event ?? r.event,
+                    project,
+                    table,
+                    row: p.row ?? null,
+                    old_row: p.old_row ?? null,
+                    truncated: p.truncated === true,
+                    seq: r.id,
+                  };
+                })
+                // The live subscription's filters apply to replays too.
+                .filter((m) =>
+                  matchesSubFilters(sub.filters, {
+                    project,
+                    table,
+                    event: m.event,
+                    row: m.row,
+                    old_row: m.old_row,
+                  }),
+                );
+              send(ws, { type: "replay", project, table, since, messages });
+              return;
+            }
+            if (typeof data.channel === "string" && data.channel) {
+              const channel = data.channel;
+              if (!isValidChannel(channel)) {
+                send(ws, { type: "error", error: "replay requires a valid channel name" });
+                return;
+              }
+              const member = members.find(
+                (m) => m.ws === ws && m.project === project && m.channel === channel,
+              );
+              if (!member) {
+                send(ws, { type: "error", error: "replay requires joining the channel first" });
+                return;
+              }
+              const rows = await fetchHistory(project, "broadcast", channel, since, REPLAY_LIMIT);
+              const messages = rows.map((r) => {
+                const p = r.payload as { event?: string; payload?: unknown; from?: string };
+                return {
+                  type: "broadcast",
+                  channel,
+                  event: p.event ?? r.event,
+                  payload: p.payload ?? null,
+                  from: p.from ?? "",
+                  seq: r.id,
+                };
+              });
+              send(ws, { type: "replay", project, channel, since, messages });
+              return;
+            }
+            send(ws, { type: "error", error: "replay requires table or channel" });
             return;
           }
 
@@ -719,17 +1063,19 @@ export function attachRealtime(server: Server): void {
       for (let i = subs.length - 1; i >= 0; i--) {
         if (subs[i].ws === ws) subs.splice(i, 1);
       }
-      // Leaving a channel with tracked presence notifies the rest.
-      const left: Array<{ project: string; channel: string }> = [];
+      // Leaving a channel with tracked presence notifies the rest —
+      // locally and, via the bus, on the other instances too.
+      const left: Array<{ project: string; channel: string; clientId: string; presence: Record<string, unknown> | null }> = [];
       for (let i = members.length - 1; i >= 0; i--) {
         const m = members[i];
         if (m.ws === ws) {
-          left.push({ project: m.project, channel: m.channel });
+          left.push({ project: m.project, channel: m.channel, clientId: m.clientId, presence: m.presence });
           members.splice(i, 1);
         }
       }
-      for (const { project, channel } of left) {
+      for (const { project, channel, clientId, presence } of left) {
         broadcastPresence(project, channel, "sync");
+        if (presence) publishPresence(project, channel, clientId, "leave", null);
       }
     });
   });
@@ -746,5 +1092,35 @@ export function attachRealtime(server: Server): void {
       // eslint-disable-next-line no-console
       console.error("[realtime] LISTEN failed, using write-path fallback only:", err.message);
     });
+    // Fase 3 item 17 — cross-instance bus (broadcast + presence).
+    // One listener per process; startBusListener itself guards
+    // double-start, and reconnects on its own after a drop.
+    startBusListener((msg) => {
+      void handleBusMessage(msg).catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error("[realtime] bus message handling failed:", (err as Error).message);
+      });
+    }).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error("[realtime] bus LISTEN failed, cross-instance broadcast/presence off:", err.message);
+    });
+    // Heartbeat so other instances can tell a dead instance's remote
+    // presence from a live one (pruned after 60 s of silence).
+    const heartbeat = setInterval(() => {
+      void publishBus({ v: 1, from_instance: INSTANCE_ID, kind: "heartbeat" }).catch(() => undefined);
+    }, 20_000);
+    heartbeat.unref?.();
+    const pruneTimer = setInterval(() => {
+      pruneStaleRemotePresence();
+      void pruneHistory().catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error("[realtime] history prune failed:", (err as Error).message);
+      });
+    }, 10 * 60_000);
+    pruneTimer.unref?.();
+    // Prune stale remote presence more often than the 60 s expiry so
+    // ghosts disappear promptly after an instance dies.
+    const presencePruneTimer = setInterval(pruneStaleRemotePresence, 30_000);
+    presencePruneTimer.unref?.();
   }
 }

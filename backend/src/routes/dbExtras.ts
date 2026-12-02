@@ -35,9 +35,15 @@ import { logAudit } from "./audit";
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** Postgres type for a column definition (vector carries dimensions). */
+/** Postgres type for a column definition (vector carries dimensions,
+ * numeric carries optional precision/scale). */
 export function pgTypeFor(col: ColumnDef): string {
   if (col.type === "vector") return `vector(${col.dimensions ?? 3})`;
+  if (col.type === "numeric") {
+    if (col.precision !== undefined)
+      return `numeric(${col.precision}${col.scale !== undefined ? `,${col.scale}` : ""})`;
+    return "numeric";
+  }
   const map: Record<string, string> = {
     text: "text",
     integer: "integer",
@@ -46,6 +52,8 @@ export function pgTypeFor(col: ColumnDef): string {
     timestamp: "timestamptz",
     jsonb: "jsonb",
     uuid: "uuid",
+    date: "date",
+    bigint: "bigint",
   };
   return map[col.type];
 }
@@ -411,6 +419,9 @@ function columnTypeForPg(pgType: string): string | null {
   if (t === "jsonb") return "jsonb";
   if (t === "uuid") return "uuid";
   if (t === "vector" || t.startsWith("vector(")) return "vector";
+  if (t === "numeric" || t.startsWith("numeric(")) return "numeric";
+  if (t === "date") return "date";
+  if (t === "bigint") return "bigint";
   return null;
 }
 
@@ -704,6 +715,16 @@ async function syncRegistry(ref: string): Promise<void> {
       type = "vector";
       dimensions = Number(fullType.match(/^vector\((\d+)\)/)?.[1] ?? 3);
     }
+    // numeric(10,2) / numeric(10): pertahankan precision/scale supaya
+    // registry tidak kehilangan batas kolom setelah schema-apply.
+    let precision: number | undefined;
+    let scale: number | undefined;
+    const numMatch = fullType.match(/^numeric\((\d+)(?:,(\d+))?\)$/);
+    if (numMatch) {
+      type = "numeric";
+      precision = Number(numMatch[1]);
+      if (numMatch[2] !== undefined) scale = Number(numMatch[2]);
+    }
     if (!type) continue; // unknown type: leave the registry entry alone
     const fk = fkByCol.get(`${tableName}.${colName}`);
     const def: ColumnDef = {
@@ -711,6 +732,8 @@ async function syncRegistry(ref: string): Promise<void> {
       type: type as ColumnDef["type"],
       nullable: Boolean(c.nullable),
       ...(dimensions !== undefined ? { dimensions } : {}),
+      ...(precision !== undefined ? { precision } : {}),
+      ...(scale !== undefined ? { scale } : {}),
       ...(fk
         ? {
             references: {

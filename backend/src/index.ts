@@ -11,6 +11,7 @@ import type { FastifyRequest } from "fastify";
 import { enforceProjectRateLimit, extractProjectRef, isOriginAllowed } from "./rateLimit";
 import { ApiError } from "./util";
 import { attachRealtime } from "./realtime";
+import { closeBusListener } from "./realtimeBus";
 import { registerConsoleRoutes, registerProjectRoutes } from "./routes/console";
 import { registerTableRoutes } from "./routes/tables";
 import { registerProjectAuthRoutes } from "./routes/projectAuth";
@@ -24,6 +25,7 @@ import { registerGithubAuthRoutes } from "./routes/githubAuth";
 import { registerAuthExtrasRoutes } from "./routes/authExtras";
 import { registerSecretRoutes } from "./routes/secrets";
 import { registerAuditRoutes } from "./routes/audit";
+import { registerDataAuditRoutes } from "./dataAudit";
 import { registerBatchRoutes } from "./routes/batch";
 import { registerDbExtrasRoutes } from "./routes/dbExtras";
 import { registerPlatformExtrasRoutes, recordUsageRequest } from "./routes/platformExtras";
@@ -170,6 +172,7 @@ async function main(): Promise<void> {
   registerAuthExtrasRoutes(app);
   registerSecretRoutes(app);
   registerAuditRoutes(app);
+  registerDataAuditRoutes(app);
   registerBatchRoutes(app);
   registerDbExtrasRoutes(app);
   registerPlatformExtrasRoutes(app);
@@ -237,6 +240,12 @@ async function main(): Promise<void> {
   startFunctionCronTicker();
 
   const shutdown = async (): Promise<void> => {
+    // Fase 3 item 17: putuskan koneksi WS yang masih terbuka sebelum
+    // app.close() — kalau tidak, close() menunggu koneksi WS selamanya
+    // dan SIGTERM tidak pernah mematikan server (restart Railway
+    // menggantung sampai SIGKILL platform).
+    app.server.closeAllConnections?.();
+    await closeBusListener();
     await app.close();
     await closeDb();
     process.exit(0);

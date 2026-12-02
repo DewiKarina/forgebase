@@ -93,7 +93,7 @@ server.listen(3101, "127.0.0.1", () => console.log("mock google on 3101"));
 MOCKJS
 node /tmp/mock-google.cjs > /tmp/mock-google.log 2>&1 &
 MOCK_PID=$!
-trap 'kill $MOCK_PID $BACKEND_PID 2>/dev/null; exit ${FAIL:-1}' EXIT
+trap 'rc=$?; kill $MOCK_PID $BACKEND_PID 2>/dev/null; exit $rc' EXIT
 
 # --- backend on :3100 with Google pointed at the mock ---
 npm run build > /tmp/google-oauth-build.log 2>&1 || { echo "BUILD FAILED"; cat /tmp/google-oauth-build.log; exit 1; }
@@ -119,12 +119,22 @@ echo "$URL_RES" | tee -a "$LOG"
 echo "$URL_RES" | grep -q "accounts.google.com/o/oauth2/v2/auth" || fail "auth URL is not Google's"
 echo "$URL_RES" | grep -q "client_id=test-google-client-id" || fail "auth URL has wrong client_id"
 echo "$URL_RES" | grep -q "redirect_uri=http" || fail "auth URL has no redirect_uri"
+# Fase 3 item 19: the authorize URL must carry a single-use `state`
+# and a PKCE S256 challenge. Every callback below needs its OWN fresh
+# state (states are single-use), so fetch one per call.
+fresh_state() {
+  curl -s "$BASE/auth/google/url" | jq -r .url \
+    | sed -n 's/.*[?&]state=\([^&]*\).*/\1/p'
+}
+echo "$URL_RES" | grep -q "state=" || fail "auth URL has no state parameter"
+echo "$URL_RES" | grep -q "code_challenge=" || fail "auth URL has no PKCE code_challenge"
+echo "$URL_RES" | grep -q "code_challenge_method=S256" || fail "auth URL has no code_challenge_method=S256"
 
 say "2. callback with valid id_token -> 302 with working console JWT"
-CB=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=valid")
+CB=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=valid&state=$(fresh_state)")
 echo "$CB" | tee -a "$LOG"
 LOC=$(echo "$CB" | grep -i "^location:" | tr -d '\r')
-curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid" | grep -q "^302$" || fail "callback did not 302"
+curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid&state=$(fresh_state)" | grep -q "^302$" || fail "callback did not 302"
 TOKEN=$(echo "$LOC" | sed -n 's/.*console_token=\([^&]*\).*/\1/p')
 REFRESH=$(echo "$LOC" | sed -n 's/.*console_refresh=\([^&]*\).*/\1/p')
 echo "$LOC" | grep -q "console_email=oauth-test%40forgebase.local" || fail "redirect has wrong email"
@@ -134,25 +144,25 @@ if [ -n "$TOKEN" ]; then
   PROJ_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/projects" -H "Authorization: Bearer $TOKEN")
   [ "$PROJ_CODE" = "200" ] || fail "token from Google callback got $PROJ_CODE on /projects"
   # second login with the same Google account links the same user
-  CB2=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=valid")
+  CB2=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=valid&state=$(fresh_state)")
   LOC2=$(echo "$CB2" | grep -i "^location:" | tr -d '\r')
   echo "$LOC2" | grep -q "console_email=oauth-test%40forgebase.local" || fail "second login did not link the same user"
 fi
 
 say "3. callback with bad-signature / expired id_token -> 401"
 for CODE in bad-sig expired; do
-  C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=$CODE")
+  C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=$CODE&state=$(fresh_state)")
   [ "$C" = "401" ] || fail "code=$CODE returned $C, expected 401"
 done
 
 say "4. callback with no id_token -> userinfo fallback works"
-CB3=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=no-id-token")
+CB3=$(curl -s -D - -o /dev/null "$BASE/auth/google/callback?code=no-id-token&state=$(fresh_state)")
 LOC3=$(echo "$CB3" | grep -i "^location:" | tr -d '\r')
 echo "$LOC3" | tee -a "$LOG"
 echo "$LOC3" | grep -q "console_email=oauth-userinfo%40forgebase.local" || fail "userinfo fallback did not return the userinfo email"
 
 say "5. callback with a bad access token -> 401"
-C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=bad-userinfo")
+C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=bad-userinfo&state=$(fresh_state)")
 [ "$C" = "401" ] || fail "bad-userinfo returned $C, expected 401"
 
 say "6. callback with no code / ?error= -> 400"
@@ -160,6 +170,17 @@ C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback")
 [ "$C" = "400" ] || fail "no-code callback returned $C, expected 400"
 C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?error=access_denied")
 [ "$C" = "400" ] || fail "error callback returned $C, expected 400"
+
+say "7. callback without state / with a bogus or reused state -> 401 (Fase 3 item 19)"
+C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid")
+[ "$C" = "400" ] || fail "no-state callback returned $C, expected 400"
+C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid&state=bogus-state-value")
+[ "$C" = "401" ] || fail "bogus-state callback returned $C, expected 401"
+ST=$(fresh_state)
+C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid&state=$ST")
+[ "$C" = "302" ] || fail "first use of a fresh state returned $C, expected 302"
+C=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/auth/google/callback?code=valid&state=$ST")
+[ "$C" = "401" ] || fail "reused state returned $C, expected 401"
 
 # cleanup test console users (best effort)
 if command -v psql >/dev/null && [ -f .env ]; then

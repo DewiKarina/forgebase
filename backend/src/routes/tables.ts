@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import * as jwt from "jsonwebtoken";
 import { pool } from "../db";
-import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef } from "../auth";
+import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
 import {
   badRequest,
   notFound,
@@ -25,6 +25,7 @@ import {
   pgTypeFor,
 } from "./dbExtras";
 import { logAudit } from "./audit";
+import { logDataAudit, actorFromProjectAccess } from "../dataAudit";
 
 const FK_ON_DELETE_SQL: Record<string, string> = {
   cascade: "CASCADE",
@@ -47,6 +48,43 @@ export function projectSchema(ref: string): string {
 
 function schema(ref: string): string {
   return projectSchema(ref);
+}
+
+/**
+ * Normalisasi satu baris untuk respons REST / audit: kolom `date`
+ * dikembalikan sebagai "YYYY-MM-DD". node-postgres mem-parse Postgres
+ * `date` menjadi objek Date (yang bila di-JSON-kan jadi ISO datetime
+ * lengkap "2026-12-02T00:00:00.000Z"); bigint/numeric sudah string
+ * dari driver dan dibiarkan apa adanya (lihat validateValue).
+ * Kolom lain tidak disentuh (timestamptz `created_at` tetap ISO).
+ */
+function serializeRow(row: Record<string, unknown>, cols: ColumnDef[]): Record<string, unknown> {
+  let dateCols: string[] | null = null;
+  for (const c of cols) {
+    if (c.type === "date") (dateCols ??= []).push(c.name);
+  }
+  if (!dateCols) return row;
+  const out = { ...row };
+  for (const name of dateCols) {
+    const v = out[name];
+    if (v instanceof Date) out[name] = v.toISOString().slice(0, 10);
+  }
+  return out;
+}
+
+/** Baris yang sama, tapi dengan kolom yang tidak boleh dibaca actor
+ * sudah dibuang (dipakai untuk payload audit before/after). */
+async function auditableRow(
+  ref: string,
+  table: string,
+  role: ProjectRole,
+  row: Record<string, unknown> | null,
+  cols: ColumnDef[],
+): Promise<Record<string, unknown> | null> {
+  if (!row) return null;
+  const denied = await deniedReadColumns(ref, table, role);
+  const cleaned = stripDeniedColumns([row], denied)[0];
+  return serializeRow(cleaned, cols);
 }
 
 /** Build the FOREIGN KEY clause for one column (validated by validateColumns). */
@@ -287,7 +325,8 @@ export function registerTableRoutes(app: FastifyInstance): void {
   // GET /api/v1/:ref/tables/:table?limit&offset&order&select&<col>=eq.<val>
   app.get("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role, user } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role, user } = auth;
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const q = req.query as Record<string, string | string[] | undefined>;
@@ -432,13 +471,27 @@ export function registerTableRoutes(app: FastifyInstance): void {
         return out;
       });
     }
+    // Fase 3 item 18: kolom `date` dinormalisasi ke YYYY-MM-DD, dan
+    // baca end-user dicatat ringkas di audit trail (jumlah baris +
+    // filter, tanpa isi baris). Audit best-effort dan di-await supaya
+    // pembaca audit langsung melihat entri ini setelah respons.
+    data = data.map((row) => serializeRow(row, cols));
+    await logDataAudit({
+      projectRef: ref,
+      table,
+      action: "read",
+      actor: actorFromProjectAccess(req, auth),
+      rowCount: countRes.rows[0].c,
+      filter: req.url.split("?")[1] ?? null,
+    });
     return { data, count: countRes.rows[0].c };
   });
 
   // POST /api/v1/:ref/tables/:table (api key) -> row
   app.post("/api/v1/:ref/tables/:table", async (req, reply) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role, user } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role, user } = auth;
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -487,6 +540,33 @@ export function registerTableRoutes(app: FastifyInstance): void {
         throw badRequest("upsert needs at least one non-conflict column to update");
     }
     const placeholders = values.map((_, i) => `$${i + 1}`).join(", ");
+    // Fase 3 item 18: untuk upsert yang meng-update baris lama, ambil
+    // dulu baris lamanya supaya audit trail mencatat before yang benar
+    // (INSERT ... ON CONFLICT hanya mengembalikan baris baru).
+    // Bila kunci konflik tidak ada di body, tidak ada baris lama yang
+    // mungkin cocok — lewati lookup.
+    let upsertOld: Record<string, unknown> | null = null;
+    if (conflictCols) {
+      const conds: string[] = [];
+      const cparams: unknown[] = [];
+      let allKeysPresent = true;
+      for (const cc of conflictCols) {
+        const idx = names.indexOf(cc);
+        if (idx === -1) {
+          allKeysPresent = false;
+          break;
+        }
+        cparams.push(values[idx]);
+        conds.push(`${qi(cc)} = $${cparams.length}`);
+      }
+      if (allKeysPresent) {
+        const old = await pool.query(
+          `SELECT * FROM ${qi(schema(ref))}.${qi(table)} WHERE ${conds.join(" AND ")}`,
+          cparams,
+        );
+        upsertOld = old.rows[0] ?? null;
+      }
+    }
     let sql: string;
     if (conflictCols) {
       const updatable = names.filter((n) => !conflictCols!.includes(n));
@@ -509,26 +589,49 @@ export function registerTableRoutes(app: FastifyInstance): void {
       throw dbError(err);
     }
     const row = rows[0];
+    // Fase 3 item 18: kolom `date` dinormalisasi ke YYYY-MM-DD di
+    // respons, dan tulis end-user dicatat di audit trail (before/after).
+    const outRow = serializeRow(row, cols);
     if (conflictCols) {
       const inserted = (row as Record<string, unknown>)._fb_inserted === true;
       delete (row as Record<string, unknown>)._fb_inserted;
+      delete (outRow as Record<string, unknown>)._fb_inserted;
       // An upsert that updated an existing row must also pass the
       // update policy (service role bypasses, as elsewhere).
       if (!inserted) await checkPolicy(ref, table, role, "update", row, user);
       const event = inserted ? "INSERT" : "UPDATE";
       broadcast({ project: ref, table, event, row });
       void fireWebhooks(ref, table, event, row, null);
-      return reply.code(inserted ? 201 : 200).send(row);
+      await logDataAudit({
+        projectRef: ref,
+        table,
+        action: inserted ? "insert" : "update",
+        actor: actorFromProjectAccess(req, auth),
+        rowId: String(row.id),
+        before: inserted ? null : await auditableRow(ref, table, role, upsertOld, cols),
+        after: await auditableRow(ref, table, role, outRow, cols),
+      });
+      return reply.code(inserted ? 201 : 200).send(outRow);
     }
     broadcast({ project: ref, table, event: "INSERT", row }); // fallback emit
     void fireWebhooks(ref, table, "INSERT", row, null);
-    return reply.code(201).send(row);
+    await logDataAudit({
+      projectRef: ref,
+      table,
+      action: "insert",
+      actor: actorFromProjectAccess(req, auth),
+      rowId: String(row.id),
+      before: null,
+      after: await auditableRow(ref, table, role, outRow, cols),
+    });
+    return reply.code(201).send(outRow);
   });
 
   // PATCH /api/v1/:ref/tables/:table?id=eq.<id> (api key) -> updated rows
   app.patch("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role, user } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role, user } = auth;
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -572,14 +675,26 @@ export function registerTableRoutes(app: FastifyInstance): void {
         old_row: oldById.get(String(row.id)) ?? null,
       });
       void fireWebhooks(ref, table, "UPDATE", row, oldById.get(String(row.id)) ?? null);
+      // Fase 3 item 18: update end-user dicatat per baris dengan
+      // before/after (kolom date dinormalisasi, kolom terlarang dibuang).
+      await logDataAudit({
+        projectRef: ref,
+        table,
+        action: "update",
+        actor: actorFromProjectAccess(req, auth),
+        rowId: String(row.id),
+        before: await auditableRow(ref, table, role, oldById.get(String(row.id)) ?? null, cols),
+        after: await auditableRow(ref, table, role, serializeRow(row, cols), cols),
+      });
     }
-    return rows;
+    return rows.map((row) => serializeRow(row, cols));
   });
 
   // DELETE /api/v1/:ref/tables/:table?id=eq.<id> (api key)
   app.delete("/api/v1/:ref/tables/:table", async (req) => {
     const { ref, table } = req.params as { ref: string; table: string };
-    const { role, user } = await requireProjectAccess(req, ref);
+    const auth = await requireProjectAccess(req, ref);
+    const { role, user } = auth;
     if (!isValidIdent(table)) throw badRequest("invalid table name");
     const cols = await getTableDef(ref, table);
     const params: unknown[] = [];
@@ -601,6 +716,17 @@ export function registerTableRoutes(app: FastifyInstance): void {
     for (const row of rows) {
       broadcast({ project: ref, table, event: "DELETE", row: null, old_row: row });
       void fireWebhooks(ref, table, "DELETE", null, row);
+      // Fase 3 item 18: delete end-user dicatat per baris dengan
+      // before = baris yang dihapus.
+      await logDataAudit({
+        projectRef: ref,
+        table,
+        action: "delete",
+        actor: actorFromProjectAccess(req, auth),
+        rowId: String(row.id),
+        before: await auditableRow(ref, table, role, serializeRow(row, cols), cols),
+        after: null,
+      });
     }
     return { deleted: rows.length };
   });
