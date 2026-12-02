@@ -16,7 +16,7 @@ import {
   type GraphQLOutputType,
 } from "graphql";
 import { pool } from "../db";
-import { requireConsoleUser, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
+import { requireConsoleUserLive, requireConsoleProject, requireProjectAccess, getProjectByRef, type ProjectRole } from "../auth";
 import {
   badRequest,
   notFound,
@@ -1493,7 +1493,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Extensions (1.11) ----
   app.get("/api/v1/extensions", async (req) => {
-    requireConsoleUser(req);
+    await requireConsoleUserLive(req);
     const { rows } = await pool.query(
       `SELECT a.name, a.default_version, a.comment,
               (e.extname IS NOT NULL) AS installed
@@ -1505,7 +1505,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/extensions", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (typeof name !== "string" || !EXTENSION_ALLOWLIST.includes(name))
@@ -1526,7 +1526,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/extensions/:name", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { name } = req.params as { name: string };
     if (!EXTENSION_ALLOWLIST.includes(name))
       throw badRequest(`extension not allowed (allowlist: ${EXTENSION_ALLOWLIST.join(", ")})`);
@@ -1543,7 +1543,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Roles (1.10) — Postgres roles are database-global, not per-project. ----
   app.get("/api/v1/roles", async (req) => {
-    requireConsoleUser(req);
+    await requireConsoleUserLive(req);
     const { rows } = await pool.query(
       `SELECT rolname AS name, rolcanlogin AS login FROM pg_roles
         WHERE rolname NOT LIKE 'pg\\_%' AND rolname <> 'postgres'
@@ -1554,7 +1554,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/roles", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
     if (!isValidIdent(name)) throw badRequest("invalid role name (only [a-z0-9_])");
@@ -1581,7 +1581,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/roles/:name", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const { name } = req.params as { name: string };
     if (!isValidIdent(name)) throw badRequest("invalid role name");
     const { rows: cur } = await pool.query(`SELECT current_user AS u`);
@@ -1601,7 +1601,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
 
   // ---- Saved SQL queries (1.9) ----
   app.get("/api/v1/saved-queries", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const consoleUserId = await consoleUserIdByEmail(user.email);
     const q = req.query as Record<string, string | undefined>;
     const params: unknown[] = [consoleUserId];
@@ -1618,7 +1618,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/v1/saved-queries", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const consoleUserId = await consoleUserIdByEmail(user.email);
     const body = (req.body || {}) as Record<string, unknown>;
     const name = body.name as string;
@@ -1642,7 +1642,7 @@ export function registerDbExtrasRoutes(app: FastifyInstance): void {
   });
 
   app.delete("/api/v1/saved-queries/:id", async (req, reply) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const consoleUserId = await consoleUserIdByEmail(user.email);
     const { id } = req.params as { id: string };
     const { rows } = await pool.query(

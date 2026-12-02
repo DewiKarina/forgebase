@@ -12,6 +12,12 @@
 #   POST /api/v1/management-tokens               (platformExtras.ts)
 #   GET /api/v1/:ref/tables/todos (Bearer JWT konsol, data-plane —
 #     ditutup hook enforceConsoleAccess di platformB.ts)
+#   Celah ban Fase 4 (sebelumnya 200 sesudah ban, kini harus 401):
+#   GET /api/v1/audit                            (audit.ts)
+#   GET/POST/DELETE /api/v1/extensions           (dbExtras.ts)
+#   GET/POST/DELETE /api/v1/roles                (dbExtras.ts)
+#   GET/POST/DELETE /api/v1/saved-queries        (dbExtras.ts)
+#   GET /api/v1/management/projects (token fbm_) (platformExtras.ts)
 # Akun kedua yang tidak di-ban harus tetap jalan normal.
 #
 # Men-start backend sendiri di :3013 melawan Postgres lokal, DB
@@ -148,8 +154,36 @@ R=$(http GET /api/v1/organizations "$TOKEN_A")
 check_code "baseline GET /api/v1/organizations 200" 200 "$(code_of "$R")"
 R=$(http POST /api/v1/management-tokens "$TOKEN_A" '{"name":"p4ban-baseline"}')
 check_code "baseline POST /api/v1/management-tokens 201" 201 "$(code_of "$R")"
+MGMT_A=$(echo "$(body_of "$R")" | jq -r .token)
+[ "${MGMT_A#fbm_}" != "$MGMT_A" ] && echo "PASS: baseline fbm_ token tertangkap" | tee -a "$LOG" && PASS=$((PASS+1)) \
+  || { echo "FAIL: baseline fbm_ token tidak tertangkap: $MGMT_A" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("fbm_ token tertangkap"); }
 R=$(http GET "/api/v1/$REF_A/tables/todos" "$TOKEN_A")
 check_code "baseline GET data-plane (Bearer JWT konsol) 200" 200 "$(code_of "$R")"
+
+say "2b. Baseline celah ban Fase 4: audit / extensions / roles / saved-queries / fbm_"
+R=$(http GET /api/v1/audit "$TOKEN_A")
+check_code "baseline GET /api/v1/audit 200" 200 "$(code_of "$R")"
+R=$(http GET /api/v1/extensions "$TOKEN_A")
+check_code "baseline GET /api/v1/extensions 200" 200 "$(code_of "$R")"
+R=$(http POST /api/v1/extensions "$TOKEN_A" '{"name":"tidak-ada-ext"}')
+check_code "baseline POST /api/v1/extensions (nama di luar allowlist) 400" 400 "$(code_of "$R")"
+R=$(http DELETE /api/v1/extensions/tidak-ada-ext "$TOKEN_A")
+check_code "baseline DELETE /api/v1/extensions (nama di luar allowlist) 400" 400 "$(code_of "$R")"
+R=$(http GET /api/v1/roles "$TOKEN_A")
+check_code "baseline GET /api/v1/roles 200" 200 "$(code_of "$R")"
+R=$(http POST /api/v1/roles "$TOKEN_A" '{"name":"p4ban_x","password":"short"}')
+check_code "baseline POST /api/v1/roles (password <8) 400" 400 "$(code_of "$R")"
+R=$(http DELETE "/api/v1/roles/p4ban_x" "$TOKEN_A")
+check_code "baseline DELETE /api/v1/roles (role tidak ada) 404" 404 "$(code_of "$R")"
+R=$(http GET /api/v1/saved-queries "$TOKEN_A")
+check_code "baseline GET /api/v1/saved-queries 200" 200 "$(code_of "$R")"
+R=$(http POST /api/v1/saved-queries "$TOKEN_A" '{"name":"p4ban-q","sql":"SELECT 1"}')
+check_code "baseline POST /api/v1/saved-queries 201" 201 "$(code_of "$R")"
+SQ_ID=$(echo "$(body_of "$R")" | jq -r .id)
+R=$(http DELETE "/api/v1/saved-queries/$SQ_ID" "$TOKEN_A")
+check_code "baseline DELETE /api/v1/saved-queries 204" 204 "$(code_of "$R")"
+R=$(http GET /api/v1/management/projects "$MGMT_A")
+check_code "baseline GET /api/v1/management/projects (fbm_) 200" 200 "$(code_of "$R")"
 
 # =====================================================================
 say "3. Ban akun A via flag DB (operator), token TIDAK di-refresh"
@@ -175,6 +209,36 @@ check_code "GET data-plane (Bearer JWT konsol) token lama A 401" 401 "$(code_of 
 R=$(http POST /auth/login "" "{\"email\":\"$EMAIL_A\",\"password\":\"P4BanPass123456\"}")
 check_code "login A setelah ban 401" 401 "$(code_of "$R")"
 
+say "4b. Celah ban Fase 4: token LAMA A + fbm_ A langsung ditolak 401"
+R=$(http GET /api/v1/audit "$TOKEN_A")
+check_code "GET /api/v1/audit token lama A 401" 401 "$(code_of "$R")"
+echo "$(body_of "$R")" | grep -q "account is disabled" \
+  && echo "PASS: pesan GET /api/v1/audit 'account is disabled'" | tee -a "$LOG" && PASS=$((PASS+1)) \
+  || { echo "FAIL: pesan GET /api/v1/audit: $(body_of "$R")" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("pesan GET /api/v1/audit"); }
+R=$(http GET /api/v1/extensions "$TOKEN_A")
+check_code "GET /api/v1/extensions token lama A 401" 401 "$(code_of "$R")"
+R=$(http POST /api/v1/extensions "$TOKEN_A" '{"name":"tidak-ada-ext"}')
+check_code "POST /api/v1/extensions token lama A 401" 401 "$(code_of "$R")"
+R=$(http DELETE /api/v1/extensions/tidak-ada-ext "$TOKEN_A")
+check_code "DELETE /api/v1/extensions token lama A 401" 401 "$(code_of "$R")"
+R=$(http GET /api/v1/roles "$TOKEN_A")
+check_code "GET /api/v1/roles token lama A 401" 401 "$(code_of "$R")"
+R=$(http POST /api/v1/roles "$TOKEN_A" '{"name":"p4ban_x","password":"short"}')
+check_code "POST /api/v1/roles token lama A 401" 401 "$(code_of "$R")"
+R=$(http DELETE "/api/v1/roles/p4ban_x" "$TOKEN_A")
+check_code "DELETE /api/v1/roles token lama A 401" 401 "$(code_of "$R")"
+R=$(http GET /api/v1/saved-queries "$TOKEN_A")
+check_code "GET /api/v1/saved-queries token lama A 401" 401 "$(code_of "$R")"
+R=$(http POST /api/v1/saved-queries "$TOKEN_A" '{"name":"p4ban-q2","sql":"SELECT 1"}')
+check_code "POST /api/v1/saved-queries token lama A 401" 401 "$(code_of "$R")"
+R=$(http DELETE "/api/v1/saved-queries/$SQ_ID" "$TOKEN_A")
+check_code "DELETE /api/v1/saved-queries token lama A 401" 401 "$(code_of "$R")"
+R=$(http GET /api/v1/management/projects "$MGMT_A")
+check_code "GET /api/v1/management/projects fbm_ A 401" 401 "$(code_of "$R")"
+echo "$(body_of "$R")" | grep -q "account is disabled" \
+  && echo "PASS: pesan fbm_ 'account is disabled'" | tee -a "$LOG" && PASS=$((PASS+1)) \
+  || { echo "FAIL: pesan fbm_: $(body_of "$R")" | tee -a "$LOG"; FAIL=$((FAIL+1)); FAILED_TESTS+=("pesan fbm_"); }
+
 say "5. Akun B (tidak di-ban) tetap jalan normal"
 EMAIL_B="p4ban-b-$TS@forgebase.local"
 R=$(http POST /auth/signup "" "{\"email\":\"$EMAIL_B\",\"password\":\"P4BanPass123456\"}")
@@ -191,6 +255,19 @@ R=$(http GET /api/v1/organizations "$TOKEN_B")
 check_code "GET /api/v1/organizations token B 200" 200 "$(code_of "$R")"
 R=$(http POST /api/v1/management-tokens "$TOKEN_B" '{"name":"p4ban-b-ok"}')
 check_code "POST /api/v1/management-tokens token B 201" 201 "$(code_of "$R")"
+MGMT_B=$(echo "$(body_of "$R")" | jq -r .token)
+
+say "5b. Akun B tetap jalan di route celah ban Fase 4"
+R=$(http GET /api/v1/audit "$TOKEN_B")
+check_code "GET /api/v1/audit token B 200" 200 "$(code_of "$R")"
+R=$(http GET /api/v1/extensions "$TOKEN_B")
+check_code "GET /api/v1/extensions token B 200" 200 "$(code_of "$R")"
+R=$(http GET /api/v1/roles "$TOKEN_B")
+check_code "GET /api/v1/roles token B 200" 200 "$(code_of "$R")"
+R=$(http GET /api/v1/saved-queries "$TOKEN_B")
+check_code "GET /api/v1/saved-queries token B 200" 200 "$(code_of "$R")"
+R=$(http GET /api/v1/management/projects "$MGMT_B")
+check_code "GET /api/v1/management/projects fbm_ B 200" 200 "$(code_of "$R")"
 
 stop_server
 echo "==================================================" | tee -a "$LOG"

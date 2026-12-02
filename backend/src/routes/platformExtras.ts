@@ -145,7 +145,7 @@ export async function requireManagementToken(
   if (!m || !m[1].startsWith("fbm_")) throw unauthorized("missing management token");
   const tokenHash = crypto.createHash("sha256").update(m[1]).digest("hex");
   const { rows } = await pool.query(
-    `SELECT t.id, t.console_user_id, t.revoked_at, u.email
+    `SELECT t.id, t.console_user_id, t.revoked_at, u.email, u.banned
        FROM forge.management_tokens t
        JOIN forge.console_users u ON u.id = t.console_user_id
       WHERE t.token_hash = $1`,
@@ -153,6 +153,10 @@ export async function requireManagementToken(
   );
   if (rows.length === 0) throw unauthorized("invalid management token");
   if (rows[0].revoked_at) throw unauthorized("management token revoked");
+  // Celah ban Fase 4: token management milik akun yang di-ban harus mati
+  // saat akun di-ban — sebelumnya hanya revoked_at yang diperiksa, jadi
+  // token fbm_ tetap jalan sampai pemiliknya mencabutnya manual.
+  if (rows[0].banned) throw unauthorized("account is disabled");
   // Record last use (best-effort, awaited so the timestamp is real).
   await pool
     .query("UPDATE forge.management_tokens SET last_used_at = now() WHERE id = $1", [rows[0].id])

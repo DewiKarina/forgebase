@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
-import { requireConsoleUser, getAccessibleProjectRefs } from "../auth";
+import { requireConsoleUserLive, getAccessibleProjectRefs } from "../auth";
 
 /**
  * Audit log for console writes. Every console write (table create/drop/alter,
@@ -156,7 +156,7 @@ export function registerAuditRoutes(app: FastifyInstance): void {
   // GET /api/v1/audit (console, paginated) — newest first.
   // Optional ?project_ref= filter.
   app.get("/api/v1/audit", async (req) => {
-    const user = requireConsoleUser(req);
+    const user = await requireConsoleUserLive(req);
     const q = req.query as Record<string, string | undefined>;
     const limitRaw = Number(q.limit ?? 50);
     const offsetRaw = Number(q.offset ?? 0);
