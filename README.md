@@ -302,6 +302,24 @@ Optional CAPTCHA on end-user signup/login: set `TURNSTILE_SECRET_KEY`
 (or `HCAPTCHA_SECRET_KEY`) and clients must send a `captcha_token`
 verified server-side; with neither set, no captcha is required.
 
+### Console login from a project frontend (`EXTRA_CONSOLE_ORIGINS`)
+
+Project frontends (e.g. a CMS panel on another domain) log in with a
+console account through the global routes `/auth/login` and
+`/auth/refresh`. Those routes carry no project ref in the URL, so a
+project's `allowed_origins` cannot apply to them. To allow a frontend
+on another origin to call them, list its origins (comma-separated) in
+`EXTRA_CONSOLE_ORIGINS`:
+
+```env
+EXTRA_CONSOLE_ORIGINS=https://panel.example.com,https://app.example.com
+```
+
+Only the origins listed here — plus `PUBLIC_URL` / `FRONTEND_URL` /
+`DOMAIN` — may call the console auth routes from a browser; values
+that are not valid URLs are ignored. Without this, a panel on another
+origin gets a failed CORS preflight on `/auth/login` and cannot log in.
+
 ## Project structure
 
 ```

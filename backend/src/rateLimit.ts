@@ -81,6 +81,15 @@ export function consoleOrigins(): string[] {
     }
   }
   if (config.domain) out.push(`https://${config.domain}`);
+  for (const raw of (config.extraConsoleOrigins || "").split(",")) {
+    const v = raw.trim();
+    if (!v) continue;
+    try {
+      out.push(new URL(v.replace(/\/$/, "")).origin);
+    } catch {
+      /* abaikan nilai env yang bukan URL */
+    }
+  }
   return out;
 }
 

@@ -110,6 +110,14 @@ export const config = {
   // URL the Google callback redirects to with the console tokens in the
   // URL fragment (the dashboard Login page reads them). Defaults to "/".
   frontendUrl: process.env.FRONTEND_URL || "",
+  // Extra origins allowed to call the console (global) auth routes
+  // (/auth/login, /auth/refresh) from a browser — comma-separated,
+  // e.g. "https://panel-acak.sbmedia.my.id". Needed because project
+  // frontends log in with a console account, but /auth/* carries no
+  // project ref in the URL, so per-project `allowed_origins` cannot
+  // apply there. Only origins listed here (plus PUBLIC_URL /
+  // FRONTEND_URL / DOMAIN) may call the console auth routes.
+  extraConsoleOrigins: (process.env.EXTRA_CONSOLE_ORIGINS || "").trim(),
   // 6.2 Custom domain: the public domain of this ForgeBase instance
   // (e.g. forge.example.com, no scheme). Reported by GET /health and
   // GET /api/v1/instance, and used to build public URLs (auth email
