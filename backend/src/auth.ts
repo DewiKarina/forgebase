@@ -55,21 +55,31 @@ export async function rotateRefreshToken(
   token: string,
 ): Promise<{ user: ConsoleUser; token: string; refreshToken: string }> {
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  // ATOMIC rotation (Tim Backend Bugs, 2026-12-04): the old token is
+  // claimed with ONE statement — DELETE ... RETURNING — so two
+  // concurrent refreshes with the same token cannot both succeed.
+  // The old code did SELECT, then DELETE, then INSERT: two parallel
+  // requests both passed the SELECT before either DELETE ran, and
+  // BOTH got a fresh token pair (verified live: parallel refreshes
+  // with one token returned 200 + 200). A refresh token must be
+  // single-use ("one-shot"): exactly one caller may ever redeem it.
+  // If this DELETE returns no row, the token was already redeemed,
+  // revoked, or never existed — 401 either way.
   const { rows } = await pool.query(
-    `SELECT rt.id, rt.console_user_id, rt.expires_at, u.email
-       FROM forge.refresh_tokens rt
-       JOIN forge.console_users u ON u.id = rt.console_user_id
-      WHERE rt.token_hash = $1`,
+    `DELETE FROM forge.refresh_tokens rt
+      USING forge.console_users u
+      WHERE rt.token_hash = $1
+        AND u.id = rt.console_user_id
+      RETURNING rt.id, rt.console_user_id, rt.expires_at, u.email`,
     [tokenHash],
   );
   if (rows.length === 0) throw unauthorized("invalid refresh token");
   const row = rows[0];
   if (new Date(row.expires_at).getTime() < Date.now()) {
-    await pool.query("DELETE FROM forge.refresh_tokens WHERE id = $1", [row.id]);
+    // Already deleted above; an expired token is gone either way.
     throw unauthorized("refresh token expired");
   }
-  // Rotate: delete old, issue new pair.
-  await pool.query("DELETE FROM forge.refresh_tokens WHERE id = $1", [row.id]);
+  // Rotate: old token is already deleted; issue a new pair.
   const user: ConsoleUser = {
     id: row.console_user_id,
     email: row.email,
@@ -456,24 +466,30 @@ export async function rotateUserRefreshToken(
   refreshToken: string,
   req: FastifyRequest,
 ): Promise<{ user: EndUserIdentity; token: string; refreshToken: string }> {
+  // ATOMIC rotation (Tim Backend Bugs, 2026-12-04): same one-shot race
+  // as the console rotation above — the old SELECT-then-DELETE let two
+  // parallel refreshes with one token both succeed (200 + 200 live).
+  // DELETE ... RETURNING claims the token in a single statement, so
+  // exactly one caller redeems it; the loser gets 0 rows -> 401.
+  // A revoked row is claimed-and-deleted too (it was already dead),
+  // but still reports "revoked"; an expired row reports "expired".
   const { rows } = await pool.query(
-    `SELECT rt.id, rt.user_id, rt.session_id, rt.expires_at, rt.revoked_at,
-            u.email, u.banned
-       FROM forge.user_refresh_tokens rt
-       JOIN forge.users u ON u.id = rt.user_id
-      WHERE rt.token_hash = $1 AND rt.project_ref = $2`,
+    `DELETE FROM forge.user_refresh_tokens rt
+      USING forge.users u
+      WHERE rt.token_hash = $1 AND rt.project_ref = $2
+        AND u.id = rt.user_id
+      RETURNING rt.id, rt.user_id, rt.session_id, rt.expires_at,
+                rt.revoked_at, u.email, u.banned`,
     [hashToken(refreshToken), project.ref],
   );
   if (rows.length === 0) throw unauthorized("invalid refresh token");
   const row = rows[0];
   if (row.revoked_at) throw unauthorized("refresh token revoked");
   if (new Date(row.expires_at).getTime() < Date.now()) {
-    await pool.query("DELETE FROM forge.user_refresh_tokens WHERE id = $1", [row.id]);
     throw unauthorized("refresh token expired");
   }
   if (row.banned) throw unauthorized("user is banned");
-  // Rotate: delete the old refresh token and revoke its session.
-  await pool.query("DELETE FROM forge.user_refresh_tokens WHERE id = $1", [row.id]);
+  // Rotate: old token is already deleted; revoke its session.
   if (row.session_id) {
     await pool.query(
       "UPDATE forge.user_sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",

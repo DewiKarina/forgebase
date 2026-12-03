@@ -241,39 +241,52 @@ const recentBroadcasts = new Map<string, number>();
 const DEDUP_WINDOW_MS = 1500;
 
 function dedupKey(change: ChangeEvent): string {
+  // The key is the SHA-256 hex of the canonical JSON, NEVER the raw
+  // JSON itself. The raw form is the full row content: for a big row
+  // (e.g. a chapter with several KB of text) it is 4-8 KB long, and
+  // Postgres refuses to index it — `index row size N exceeds btree
+  // version 4 maximum 2704 for index "realtime_history_dedup_key_uidx"`
+  // (13.375 occurrences in app.log; every such change was delivered
+  // live but never got a history row / seq, so reconnect replay lost
+  // it). A 64-char hex hash keeps the exact same dedup semantics
+  // (same logical change -> same key on the REST path and the LISTEN
+  // path) with a fixed tiny index entry. Collision risk is negligible
+  // (SHA-256); two genuinely different changes colliding would only
+  // collapse one replay entry, never a live delivery.
   // DELETE is keyed on the row id only: the REST write path emits the
   // full old row while the trigger emits just {id} for a big row, so a
   // content-based key would never match. One row cannot be deleted
   // twice, so the id alone is a safe key.
-  if (change.event === "DELETE") {
-    return JSON.stringify({
-      project: change.project,
-      table: change.table,
-      event: change.event,
-      id: change.old_row?.id ?? change.row?.id ?? null,
-    });
-  }
   // UPDATE is keyed on the new row only: the REST path may not know
   // the old row (upsert-update), while the trigger always sends it —
   // a content-based key on old_row would never match. Two different
   // updates to the same row still differ in the new row, so both are
   // delivered; only byte-identical updates collapse (accepted: the
   // client already holds that exact state).
-  if (change.event === "UPDATE") {
-    return JSON.stringify({
-      project: change.project,
-      table: change.table,
-      event: change.event,
-      row: canonical(change.row),
-    });
-  }
-  return JSON.stringify({
-    project: change.project,
-    table: change.table,
-    event: change.event,
-    row: canonical(change.row),
-    old_row: canonical(change.old_row ?? null),
-  });
+  const canonicalJson = JSON.stringify(
+    change.event === "DELETE"
+      ? {
+          project: change.project,
+          table: change.table,
+          event: change.event,
+          id: change.old_row?.id ?? change.row?.id ?? null,
+        }
+      : change.event === "UPDATE"
+        ? {
+            project: change.project,
+            table: change.table,
+            event: change.event,
+            row: canonical(change.row),
+          }
+        : {
+            project: change.project,
+            table: change.table,
+            event: change.event,
+            row: canonical(change.row),
+            old_row: canonical(change.old_row ?? null),
+          },
+  );
+  return crypto.createHash("sha256").update(canonicalJson).digest("hex");
 }
 
 /** SQL LIKE pattern (%, _ wildcards) -> RegExp. */

@@ -148,6 +148,21 @@ function enqueueHistory<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Normalise a dedup key before it touches Postgres: anything longer
+ * than a SHA-256 hex digest (64 chars) is hashed down to one. The
+ * `dedup_key` unique index is a btree with a 2704-byte tuple limit —
+ * a raw content key (the full row JSON, see dedupKey() in realtime.ts
+ * before the hash fix) overflows it for big rows and the history
+ * insert fails. Hashing here is defence in depth: realtime.ts already
+ * hashes, but no future caller can reintroduce the overflow by
+ * passing a long key straight to this module.
+ */
+function normaliseDedupKey(key: string): string {
+  if (key.length <= 64) return key;
+  return crypto.createHash("sha256").update(key).digest("hex");
+}
+
+/**
  * Record a table change; returns its history id (the `seq` clients
  * see on the wire). Every instance records the same change (LISTEN
  * + REST write path), so the insert is ON CONFLICT DO NOTHING on the
@@ -166,13 +181,14 @@ export function recordChangeHistory(
   dedupKey: string,
 ): Promise<number> {
   return enqueueHistory(async () => {
+    const key = normaliseDedupKey(dedupKey);
     const payload = { event, row, old_row: oldRow ?? null, truncated };
     const { rows } = await pool.query(
       `INSERT INTO forge.realtime_history (project, kind, scope, event, payload, dedup_key)
        VALUES ($1, 'change', $2, $3, $4::jsonb, $5)
        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
        RETURNING id`,
-      [project, table, event, JSON.stringify(payload), dedupKey],
+      [project, table, event, JSON.stringify(payload), key],
     );
     // node-postgres returns BIGINT (BIGSERIAL id) as a string — coerce
     // to a JSON number: the wire `seq` MUST be numeric, or the SDK's
@@ -181,7 +197,7 @@ export function recordChangeHistory(
     if (rows.length > 0) return Number(rows[0].id);
     const existing = await pool.query(
       "SELECT id FROM forge.realtime_history WHERE dedup_key = $1",
-      [dedupKey],
+      [key],
     );
     if (existing.rows.length > 0) return Number(existing.rows[0].id);
     // The row vanished between the conflict and the select (pruned in
@@ -192,7 +208,7 @@ export function recordChangeHistory(
        VALUES ($1, 'change', $2, $3, $4::jsonb, $5)
        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
        RETURNING id`,
-      [project, table, event, JSON.stringify(payload), `${dedupKey}#${Date.now()}`],
+      [project, table, event, JSON.stringify(payload), normaliseDedupKey(`${key}#${Date.now()}`)],
     );
     if (retry.rows.length > 0) return Number(retry.rows[0].id);
     throw new Error("realtime history insert failed");
