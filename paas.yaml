@@ -1,0 +1,12 @@
+# ForgeBase di PaaS — service BACKEND SAJA (bukan situs).
+# File deploy-only: hanya ada di bare repo PaaS, bukan di repo kanonik SB Git.
+# Env (DATABASE_URL, STORAGE_DIR, FORGE_JWT_SECRET, HOST) sudah disiapkan
+# Tim Storage di data/services/forgebase/.env + data/projects/forgebase/env;
+# PORT disuntik runner dari slot proyek (9208).
+name: forgebase
+runtime: node
+build: "cd backend && npm ci --no-audit --no-fund && npm run build"
+start: "node backend/dist/index.js"
+port: auto
+volumes:
+  - storage
